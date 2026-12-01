@@ -26,11 +26,7 @@ class VulkanRenderer(RenderDriver):
             backend.device, len(backend.swapchain.swapchain_images)
         )
         self._passes: list[RenderStage] = [
-            TrianglePass(
-                backend.device,
-                backend.swapchain,
-                self._command_pool.command_pool
-            )
+            TrianglePass(backend.device, backend.swapchain, self._command_pool.command_pool)
         ]
         self._record_command_buffers()
 

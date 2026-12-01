@@ -1,8 +1,6 @@
 """Vulkan pass that owns and draws the starter triangle."""
 
 from __future__ import annotations
-from vulkan_py.handles import VkDescriptorSet
-from _ctypes import Array
 
 import ctypes
 import struct
@@ -28,17 +26,30 @@ from mosaic.engine.utils.vulkan.transition_image_layout import (
 )
 
 if TYPE_CHECKING:
+    from _ctypes import Array
+
+    from vulkan_py.handles import VkDescriptorSet
+
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
     from mosaic.engine.platform.backend.vulkan.vulkan_swapchain import VulkanSwapchain
 
 
 @dataclass(slots=True)
 class UniformBufferObject:
+    """Basic UBO class."""
+
     model: glm.mat4
     view: glm.mat4
     proj: glm.mat4
 
     def to_bytes(self) -> bytes:
+        """
+        Pack the data from the dataclass into GPU readable bytes.
+
+        Returns:
+            bytes: Contiguous bytes representing the UBO data.
+
+        """
         values = (
             float(matrix[column][row])
             for matrix in (self.model, self.view, self.proj)
@@ -64,10 +75,7 @@ class TrianglePass(RenderStage):
     _descriptor_set_layout: vk.VkDescriptorSetLayout
 
     def __init__(
-        self,
-        device: VulkanDevice,
-        swapchain: VulkanSwapchain,
-        command_pool: vk.VkCommandPool
+        self, device: VulkanDevice, swapchain: VulkanSwapchain, command_pool: vk.VkCommandPool
     ) -> None:
         self._start_time = time.perf_counter()
 
@@ -81,9 +89,7 @@ class TrianglePass(RenderStage):
         self._create_descriptor_sets()
 
     @override
-    def record(
-        self, command_buffer: vk.VkCommandBuffer, image_index: int
-    ) -> None:
+    def record(self, command_buffer: vk.VkCommandBuffer, image_index: int) -> None:
         # Before starting rendering, transition the swapchain image to ColorAttachmentOptimal
         transition_image_layout(
             device=self._device.device,
@@ -247,9 +253,13 @@ class TrianglePass(RenderStage):
         self._device.device.vkFreeMemory(self._vertex_buffer_memory, None)
         self._device.device.vkDestroyBuffer(self._index_buffer, None)
         self._device.device.vkFreeMemory(self._index_buffer_memory, None)
+        for i in range(len(self._uniform_buffers_memory)):
+            self._device.device.vkDestroyBuffer(self._uniform_buffers[i], None)
+            self._device.device.vkFreeMemory(self._uniform_buffers_memory[i], None)
         self._device.device.vkDestroyPipeline(self._pipeline, None)
         self._device.device.vkDestroyPipelineLayout(self._pipeline_layout, None)
         self._device.device.vkDestroyDescriptorPool(self._descriptor_pool, None)
+        self._device.device.vkDestroyDescriptorSetLayout(self._descriptor_set_layout, None)
 
     def _create_descriptor_set_layout(self) -> None:
         ubo_layout_binding = vk.VkDescriptorSetLayoutBinding(

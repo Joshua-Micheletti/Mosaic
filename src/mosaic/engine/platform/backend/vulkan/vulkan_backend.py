@@ -1,9 +1,10 @@
 """Vulkan Backend Module."""
 
 import ctypes
+from collections.abc import Callable
 from ctypes import byref, c_uint32, pointer
 from enum import IntEnum
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
 import vulkan_py as vk
 
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     from mosaic.engine.platform.window.window import Window
 
 UINT64_MAX = 0xFFFFFFFFFFFFFFFF
+
 
 class DrawFrameStatus(IntEnum):
     """Enumerator for the returning status of the rendering step."""
@@ -47,10 +49,6 @@ class VulkanBackend(Closable):
         return self._swapchain
 
     @property
-    def MAX_FRAMES_IN_FLIGHT(self) -> int:
-        return self._MAX_FRAMES_IN_FLIGHT 
-
-    @property
     def current_frame(self) -> int:
         return self._frame_sync.current_frame
 
@@ -61,7 +59,9 @@ class VulkanBackend(Closable):
         self._surface = VulkanSurface(window)
         self._device = VulkanDevice(self._surface.instance, self._surface.surface)
         self._swapchain = VulkanSwapchain(window.width, window.height, self._device, self._surface)
-        self._frame_sync = VulkanFrameSync(self._device, self._swapchain, self._MAX_FRAMES_IN_FLIGHT)
+        self._frame_sync = VulkanFrameSync(
+            self._device, self._swapchain, self._MAX_FRAMES_IN_FLIGHT
+        )
         # https://github.com/StormMGamming41/vulkan-py/blob/main/examples/hello_triangle.py#L21
 
     def close(self) -> None:
@@ -76,7 +76,9 @@ class VulkanBackend(Closable):
         """Wait for all device work to finish."""
         check(self._device.device.vkDeviceWaitIdle(), "vkDeviceWaitIdle")
 
-    def draw_frame(self, command_buffers: list[vk.VkCommandBuffer], update_frame: Callable[[int], None]) -> DrawFrameStatus:
+    def draw_frame(
+        self, command_buffers: list[vk.VkCommandBuffer], update_frame: Callable[[int], None]
+    ) -> DrawFrameStatus:
         """Acquire, submit, and present a frame using renderer-recorded commands."""
         frame = self._frame_sync.current_frame
         fence = self._frame_sync.in_flight_fences[frame]
@@ -177,5 +179,3 @@ class VulkanBackend(Closable):
 
         """
         return self._window.wait_for_framebuffer()
-
-
