@@ -1,11 +1,13 @@
 """Vulkan pass that owns and draws the starter triangle."""
 
 from __future__ import annotations
+from mosaic.engine.utils.vulkan.texture import create_image
+from PIL.Image import Image
 
 import ctypes
 import struct
 import time
-from ctypes import byref, c_int32, c_void_p, cast, pointer
+from ctypes import byref, c_int32, c_void_p, cast, pointer, c_uint64
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, override
 
@@ -13,11 +15,14 @@ import vulkan_py as vk
 from pyglm import glm
 
 from mosaic.engine.renderer.vulkan_renderer.vulkan_render_stage import RenderStage
+from mosaic.engine.utils.data.image.image import load_image
+from mosaic.engine.utils.path_utils import important_directories
 from mosaic.engine.utils.vulkan.debug import check
 from mosaic.engine.utils.vulkan.memory import (
     Vertex,
     create_and_fill_gpu_buffer,
     create_buffer,
+    load_data_to_buffer,
 )
 from mosaic.engine.utils.vulkan.shader import load_shader_module
 from mosaic.engine.utils.vulkan.transition_image_layout import (
@@ -73,6 +78,8 @@ class TrianglePass(RenderStage):
     _start_time: float
     _descriptor_pool: vk.VkDescriptorPool
     _descriptor_set_layout: vk.VkDescriptorSetLayout
+    _texture_image: vk.VkImage
+    _texture_image_memory: vk.VkDeviceMemory
 
     def __init__(
         self, device: VulkanDevice, swapchain: VulkanSwapchain, command_pool: vk.VkCommandPool
@@ -83,6 +90,7 @@ class TrianglePass(RenderStage):
         self._swapchain = swapchain
         self._command_pool = command_pool
         self._create_descriptor_set_layout()
+        self._create_texture_image()
         self._create_graphics_pipeline()
         self._create_uniform_buffers()
         self._create_descriptor_pool()
@@ -283,6 +291,37 @@ class TrianglePass(RenderStage):
             "vkCreateDescriptorSetLayout",
         )
         self._descriptor_set_layout = descriptor_set_layout
+
+    def _create_texture_image(self) -> None:
+        image: Image = load_image(
+            image_path=important_directories["textures"] / "texture.jpg", mode="RGBA"
+        )
+
+        size: int = image.size[0] * image.size[1] * 4
+
+        # create the vertex buffer that is optimized for the GPU and invisible by the CPU
+        staging_buffer, staging_memory = create_buffer(
+            data_length=size,
+            device=self._device,
+            usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        )
+
+        load_data_to_buffer(data=image.tobytes(), device=self._device, buffer_memory=staging_memory)
+
+        image.close()
+
+        create_image(
+            device=self._device,
+            width=image.size[0],
+            height=image.size[1],
+            format_flag=vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
+            tiling=vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
+            usage=vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+            | vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_SAMPLED_BIT,
+            memory_properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        )
 
     def _create_graphics_pipeline(self) -> None:
         # load the shaders
