@@ -1,4 +1,5 @@
 """Vulkan memory utilities."""
+from mosaic.engine.utils.vulkan.transition_image_layout import transition_image_layout, ImageLayoutTransition
 
 import ctypes
 from ctypes import byref, c_void_p
@@ -215,6 +216,79 @@ def copy_buffer(
     )
     copy_regions = (vk.VkBufferCopy * 1)(copy_region)
 
+    command_buffers = begin_single_time_commands(command_pool, device)
+
+    # send the command to copy the data between buffers
+    device.device.vkCmdCopyBuffer(
+        command_buffers[0],
+        source,
+        destination,
+        1,
+        copy_regions,
+    )
+
+    end_single_time_commands(command_buffers, device, command_pool)
+
+
+def copy_buffer_to_image(device, command_pool, buffer, image, width, height):
+    region = vk.VkBufferImageCopy(
+        bufferOffset=0,
+        bufferRowLength=0,
+        bufferImageHeight=0,
+        imageSubresource=vk.VkImageSubresourceLayers(
+            aspectMask=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
+            mipLevel=0,
+            baseArrayLayer=0,
+            layerCount=1,
+        ),
+        imageOffset=vk.VkOffset3D(x=0, y=0, z=0),
+        imageExtent=vk.VkExtent3D(width=width, height=height, depth=1)
+    )
+
+    command_buffers = begin_single_time_commands(command_pool, device)
+
+    transition_image_layout(
+        device=device.device,
+        command_buffer=command_buffers[0],
+        image=image,
+        transition=ImageLayoutTransition(
+            old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED,
+            new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_NONE,
+            dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+            dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT
+        )
+    )
+    # send the command to copy the data between buffers
+    device.device.vkCmdCopyBufferToImage(
+        command_buffers[0],
+        buffer,
+        image,
+        vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1,
+        region,
+    )
+
+    transition_image_layout(
+        device=device.device,
+        command_buffer=command_buffers[0],
+        image=image,
+        transition=ImageLayoutTransition(
+            old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_SHADER_READ_BIT,
+            src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+        )
+    )
+
+    end_single_time_commands(command_buffers, device, command_pool)
+
+
+
+def begin_single_time_commands(command_pool, device):
     # allocate a command buffer for the moving operation
     allocate_info = vk.VkCommandBufferAllocateInfo(
         commandPool=command_pool,
@@ -238,18 +312,14 @@ def copy_buffer(
         "vkBeginCommandBuffer",
     )
 
-    # send the command to copy the data between buffers
-    device.device.vkCmdCopyBuffer(
-        command_buffer,
-        source,
-        destination,
-        1,
-        copy_regions,
-    )
+    return command_buffers
+
+
+def end_single_time_commands(command_buffers, device, command_pool):
 
     # end the operations in the command buffer
     check(
-        device.device.vkEndCommandBuffer(command_buffer),
+        device.device.vkEndCommandBuffer(command_buffers[0]),
         "vkEndCommandBuffer",
     )
 

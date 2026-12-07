@@ -1,4 +1,5 @@
 """Vulkan Swapchain Module."""
+from mosaic.engine.utils.vulkan.texture import create_image_view
 
 import ctypes
 from ctypes import byref, c_uint32
@@ -199,26 +200,7 @@ class VulkanSwapchain(Closable):
         """
         self._swapchain_image_views = []
         for img in self._swapchain_images:
-            create_info = vk.VkImageViewCreateInfo(
-                image=img,
-                viewType=vk.VkImageViewType.VK_IMAGE_VIEW_TYPE_2D,
-                format=self._swapchain_format,
-                components=vk.VkComponentMapping(
-                    r=vk.VkComponentSwizzle.VK_COMPONENT_SWIZZLE_IDENTITY,
-                    g=vk.VkComponentSwizzle.VK_COMPONENT_SWIZZLE_IDENTITY,
-                    b=vk.VkComponentSwizzle.VK_COMPONENT_SWIZZLE_IDENTITY,
-                    a=vk.VkComponentSwizzle.VK_COMPONENT_SWIZZLE_IDENTITY,
-                ),
-                subresourceRange=vk.VkImageSubresourceRange(
-                    aspectMask=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
-                    baseMipLevel=0,
-                    levelCount=1,
-                    baseArrayLayer=0,
-                    layerCount=1,
-                ),
-            )
-            view = vk.VkImageView()
-            check(
-                device.device.vkCreateImageView(create_info, None, byref(view)), "vkCreateImageView"
-            )
-            self._swapchain_image_views.append(view)
+            image_view = create_image_view(device.device, img, self._swapchain_format)
+
+            self._swapchain_image_views.append(image_view)
+

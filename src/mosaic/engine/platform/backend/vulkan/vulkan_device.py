@@ -22,6 +22,7 @@ class VulkanDevice(Closable):
     _present_queue: vk.VkQueue
 
     _memory_properties: vk.VkPhysicalDeviceMemoryProperties
+    _physical_device_properties: vk.VkPhysicalDeviceProperties
 
     @property
     def physical_device(self) -> vk.VkPhysicalDevice:
@@ -54,6 +55,10 @@ class VulkanDevice(Closable):
     @property
     def memory_properties(self) -> vk.VkPhysicalDeviceMemoryProperties:
         return self._memory_properties
+
+    @property
+    def physical_device_properties(self) -> vk.VkPhysicalDeviceProperties:
+        return self._physical_device_properties
 
     def __init__(self, instance: vk.Instance, surface: vk.VkSurfaceKHR) -> None:
         self._pick_physical_device(instance, surface)
@@ -102,6 +107,12 @@ class VulkanDevice(Closable):
             byref(self._memory_properties),
         )
 
+        self._physical_device_properties = vk.VkPhysicalDeviceProperties()
+        instance.vkGetPhysicalDeviceProperties(
+            self._physical_device,
+            byref(self._physical_device_properties),
+        )
+
         print(f"Using GPU: {name} (graphics family={gfx}, present family={present})")
 
     def _create_logical_device(self, instance: vk.Instance) -> None:
@@ -136,7 +147,11 @@ class VulkanDevice(Closable):
         if not supported_13.synchronization2 or not supported_13.dynamicRendering:
             error = "Selected GPU does not support synchronization2 and dynamicRendering"
             raise RuntimeError(error)
+        if not supported_features.features.samplerAnisotropy:
+            error = "Selected GPU does not support samplerAnisotropy"
+            raise RuntimeError(error)
 
+        features.samplerAnisotropy = vk.VK_TRUE
         enabled_13 = vk.VkPhysicalDeviceVulkan13Features(
             synchronization2=vk.VK_TRUE, dynamicRendering=vk.VK_TRUE
         )

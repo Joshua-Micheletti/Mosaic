@@ -1,7 +1,7 @@
 """Vulkan pass that owns and draws the starter triangle."""
 
 from __future__ import annotations
-from mosaic.engine.utils.vulkan.texture import create_image
+from mosaic.engine.utils.vulkan.texture import create_image, create_image_view
 from PIL.Image import Image
 
 import ctypes
@@ -23,6 +23,7 @@ from mosaic.engine.utils.vulkan.memory import (
     create_and_fill_gpu_buffer,
     create_buffer,
     load_data_to_buffer,
+    copy_buffer_to_image,
 )
 from mosaic.engine.utils.vulkan.shader import load_shader_module
 from mosaic.engine.utils.vulkan.transition_image_layout import (
@@ -80,6 +81,8 @@ class TrianglePass(RenderStage):
     _descriptor_set_layout: vk.VkDescriptorSetLayout
     _texture_image: vk.VkImage
     _texture_image_memory: vk.VkDeviceMemory
+    _texture_image_view: vk.VkImageView
+    _texture_sampler: vk.VkSampler
 
     def __init__(
         self, device: VulkanDevice, swapchain: VulkanSwapchain, command_pool: vk.VkCommandPool
@@ -91,6 +94,8 @@ class TrianglePass(RenderStage):
         self._command_pool = command_pool
         self._create_descriptor_set_layout()
         self._create_texture_image()
+        self._create_texture_image_view()
+        self._create_texture_sampler()
         self._create_graphics_pipeline()
         self._create_uniform_buffers()
         self._create_descriptor_pool()
@@ -261,6 +266,10 @@ class TrianglePass(RenderStage):
         self._device.device.vkFreeMemory(self._vertex_buffer_memory, None)
         self._device.device.vkDestroyBuffer(self._index_buffer, None)
         self._device.device.vkFreeMemory(self._index_buffer_memory, None)
+        self._device.device.vkDestroyImageView(self._texture_image_view, None)
+        self._device.device.vkDestroyImage(self._texture_image, None)
+        self._device.device.vkFreeMemory(self._texture_image_memory, None)
+        self._device.device.vkDestroySampler(self._texture_sampler, None)
         for i in range(len(self._uniform_buffers_memory)):
             self._device.device.vkDestroyBuffer(self._uniform_buffers[i], None)
             self._device.device.vkFreeMemory(self._uniform_buffers_memory[i], None)
@@ -312,7 +321,7 @@ class TrianglePass(RenderStage):
 
         image.close()
 
-        create_image(
+        self._texture_image, self._texture_image_memory = create_image(
             device=self._device,
             width=image.size[0],
             height=image.size[1],
@@ -322,6 +331,57 @@ class TrianglePass(RenderStage):
             | vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_SAMPLED_BIT,
             memory_properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
         )
+
+        copy_buffer_to_image(
+            device=self._device,
+            command_pool=self._command_pool,
+            buffer=staging_buffer,
+            image=self._texture_image,
+            width=image.size[0],
+            height=image.size[1],
+        )
+
+        self._device.device.vkDestroyBuffer(staging_buffer, None)
+        self._device.device.vkFreeMemory(staging_memory, None)
+
+    def _create_texture_image_view(self) -> None:
+        """
+        Create the image views of the texture image.
+
+        Args:
+            device (VulkanDevice): Vulkan Device.
+
+        """
+        self._texture_image_view = create_image_view(
+            device=self._device.device, texture_image=self._texture_image
+        )
+
+    def _create_texture_sampler(self) -> None:
+
+        sampler_info = vk.VkSamplerCreateInfo(
+            magFilter=vk.VkFilter.VK_FILTER_LINEAR,
+            minFilter=vk.VkFilter.VK_FILTER_LINEAR,
+            mipmapMode=vk.VkSamplerMipmapMode.VK_SAMPLER_MIPMAP_MODE_LINEAR,
+            mipLodBias=0.0,
+            minLod=0.0,
+            maxLod=0.0,
+            addressModeU=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
+            addressModeV=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
+            addressModeW=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
+            anisotropyEnable=vk.VK_TRUE,
+            maxAnisotropy=self._device.physical_device_properties.limits.maxSamplerAnisotropy,
+            compareEnable=vk.VK_FALSE,
+            compareOp=vk.VkCompareOp.VK_COMPARE_OP_ALWAYS,
+            borderColor=vk.VkBorderColor.VK_BORDER_COLOR_INT_OPAQUE_BLACK,
+            unnormalizedCoordinates=vk.VK_FALSE,
+        )
+
+        sampler = vk.VkSampler()
+        check(
+            self._device.device.vkCreateSampler(sampler_info, None, byref(sampler)),
+            "vkCreateSampler",
+        )
+        self._texture_sampler = sampler
 
     def _create_graphics_pipeline(self) -> None:
         # load the shaders
