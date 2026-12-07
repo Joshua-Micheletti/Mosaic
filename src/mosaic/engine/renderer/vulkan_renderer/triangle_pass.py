@@ -286,8 +286,20 @@ class TrianglePass(RenderStage):
             stageFlags=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_VERTEX_BIT,
         )
 
+        texture_sampler_layout_binding = vk.VkDescriptorSetLayoutBinding(
+            binding=1,
+            descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptorCount=1,
+            stageFlags=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_FRAGMENT_BIT,
+        )
+
+        bindings = (vk.VkDescriptorSetLayoutBinding * 2)(
+            ubo_layout_binding,
+            texture_sampler_layout_binding,
+        )
+
         ubo_layout_info = vk.VkDescriptorSetLayoutCreateInfo(
-            bindingCount=1, pBindings=pointer(ubo_layout_binding)
+            bindingCount=len(bindings), pBindings=bindings
         )
 
         descriptor_set_layout = vk.VkDescriptorSetLayout()
@@ -409,17 +421,17 @@ class TrianglePass(RenderStage):
 
         # define the variables in the vertex shader and how they are laid out in memory
         vertices = [
-            Vertex(glm.vec2(-0.5, -0.5), glm.vec3(1.0, 0.0, 0.0)),
-            Vertex(glm.vec2(0.5, -0.5), glm.vec3(0.0, 1.0, 0.0)),
-            Vertex(glm.vec2(0.5, 0.5), glm.vec3(0.0, 0.0, 1.0)),
-            Vertex(glm.vec2(-0.5, 0.5), glm.vec3(1.0, 1.0, 1.0)),
+            Vertex(glm.vec2(-0.5, -0.5), glm.vec3(1.0, 0.0, 0.0), glm.vec2(0.0, 0.0)),
+            Vertex(glm.vec2(0.5, -0.5), glm.vec3(0.0, 1.0, 0.0), glm.vec2(1.0, 0.0)),
+            Vertex(glm.vec2(0.5, 0.5), glm.vec3(0.0, 0.0, 1.0), glm.vec2(1.0, 1.0)),
+            Vertex(glm.vec2(-0.5, 0.5), glm.vec3(1.0, 1.0, 1.0), glm.vec2(0.0, 1.0)),
         ]
 
         indices = [0, 1, 2, 2, 3, 0]
 
         # pack the vertices in a byte configuration that is useful by the GPU
         packed_vertices = b"".join(
-            struct.pack("<5f", *vertex.pos, *vertex.color) for vertex in vertices
+            struct.pack("<7f", *vertex.pos, *vertex.color, *vertex.uv) for vertex in vertices
         )
         packed_indices = struct.pack(f"<{len(indices)}I", *indices)
 
@@ -441,7 +453,7 @@ class TrianglePass(RenderStage):
 
         binding = vk.VkVertexInputBindingDescription(
             binding=0,  # define the binding position
-            stride=20,  # define the length of the single data ((2 + 3) * 4)
+            stride=28,  # define the length of the single data ((2 + 3 + 2) * 4)
             # specify if the data should change per vertex or per instance
             inputRate=vk.VkVertexInputRate.VK_VERTEX_INPUT_RATE_VERTEX,
         )
@@ -456,7 +468,13 @@ class TrianglePass(RenderStage):
             location=1, binding=0, format=vk.VkFormat.VK_FORMAT_R32G32B32_SFLOAT, offset=8
         )
 
-        attributes = (vk.VkVertexInputAttributeDescription * 2)(attribute_pos, attribute_col)
+        attribute_uv = vk.VkVertexInputAttributeDescription(
+            location=2, binding=0, format=vk.VkFormat.VK_FORMAT_R32G32_SFLOAT, offset=20
+        )
+
+        attributes = (vk.VkVertexInputAttributeDescription * 3)(
+            attribute_pos, attribute_col, attribute_uv
+        )
 
         vertex_input = vk.VkPipelineVertexInputStateCreateInfo(
             vertexBindingDescriptionCount=len(bindings),
@@ -629,16 +647,25 @@ class TrianglePass(RenderStage):
             self._uniform_buffers_mapped.append(mapped)
 
     def _create_descriptor_pool(self) -> None:
-        pool_size = vk.VkDescriptorPoolSize(
+        uniform_buffer_pool_size = vk.VkDescriptorPoolSize(
             type=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             descriptorCount=len(self._swapchain.swapchain_images),
+        )
+
+        texture_sampler_pool_size = vk.VkDescriptorPoolSize(
+            type=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptorCount=len(self._swapchain.swapchain_images),
+        )
+
+        pool_size = (vk.VkDescriptorPoolSize * 2)(
+            uniform_buffer_pool_size, texture_sampler_pool_size
         )
 
         pool_info = vk.VkDescriptorPoolCreateInfo(
             flags=vk.VkDescriptorPoolCreateFlagBits.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
             maxSets=len(self._swapchain.swapchain_images),
-            poolSizeCount=1,
-            pPoolSizes=pointer(pool_size),
+            poolSizeCount=len(pool_size),
+            pPoolSizes=pool_size,
         )
 
         self._descriptor_pool = vk.VkDescriptorPool()
@@ -681,7 +708,13 @@ class TrianglePass(RenderStage):
                 ),
             )
 
-            descriptor_write = vk.VkWriteDescriptorSet(
+            image_info = vk.VkDescriptorImageInfo(
+                sampler=self._texture_sampler,
+                imageView=self._texture_image_view,
+                imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            )
+
+            buffer_descriptor_write = vk.VkWriteDescriptorSet(
                 dstSet=self._descriptor_sets[i],
                 dstBinding=0,
                 dstArrayElement=0,
@@ -690,9 +723,22 @@ class TrianglePass(RenderStage):
                 pBufferInfo=pointer(buffer_info),
             )
 
+            image_descriptor_write = vk.VkWriteDescriptorSet(
+                dstSet=self._descriptor_sets[i],
+                dstBinding=1,
+                dstArrayElement=0,
+                descriptorCount=1,
+                descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                pImageInfo=pointer(image_info),
+            )
+
+            descriptor_writes = (vk.VkWriteDescriptorSet * 2)(
+                buffer_descriptor_write, image_descriptor_write
+            )
+
             self._device.device.vkUpdateDescriptorSets(
-                1,
-                pointer(descriptor_write),
+                len(descriptor_writes),
+                descriptor_writes,
                 0,
                 None,
             )

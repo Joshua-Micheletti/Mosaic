@@ -22,6 +22,7 @@ class Vertex:
 
     pos: glm.vec2
     color: glm.vec3
+    uv: glm.vec2
 
 
 def find_memory_type(
