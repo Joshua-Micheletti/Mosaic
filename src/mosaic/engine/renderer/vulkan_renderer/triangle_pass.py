@@ -1,13 +1,11 @@
 """Vulkan pass that owns and draws the starter triangle."""
 
 from __future__ import annotations
-from mosaic.engine.utils.vulkan.texture import create_image, create_image_view
-from PIL.Image import Image
 
 import ctypes
 import struct
 import time
-from ctypes import byref, c_int32, c_void_p, cast, pointer, c_uint64
+from ctypes import byref, c_int32, c_void_p, cast, pointer
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, override
 
@@ -15,17 +13,18 @@ import vulkan_py as vk
 from pyglm import glm
 
 from mosaic.engine.renderer.vulkan_renderer.vulkan_render_stage import RenderStage
-from mosaic.engine.utils.data.image.image import load_image
+from mosaic.engine.utils.media.image.image import load_image
 from mosaic.engine.utils.path_utils import important_directories
 from mosaic.engine.utils.vulkan.debug import check
 from mosaic.engine.utils.vulkan.memory import (
     Vertex,
+    copy_buffer_to_image,
     create_and_fill_gpu_buffer,
     create_buffer,
     load_data_to_buffer,
-    copy_buffer_to_image,
 )
 from mosaic.engine.utils.vulkan.shader import load_shader_module
+from mosaic.engine.utils.vulkan.texture import create_image, create_image_view
 from mosaic.engine.utils.vulkan.transition_image_layout import (
     ImageLayoutTransition,
     transition_image_layout,
@@ -34,6 +33,7 @@ from mosaic.engine.utils.vulkan.transition_image_layout import (
 if TYPE_CHECKING:
     from _ctypes import Array
 
+    from PIL.Image import Image
     from vulkan_py.handles import VkDescriptorSet
 
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice

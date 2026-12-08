@@ -1,5 +1,4 @@
 """Vulkan Swapchain Module."""
-from mosaic.engine.utils.vulkan.texture import create_image_view
 
 import ctypes
 from ctypes import byref, c_uint32
@@ -9,6 +8,7 @@ import vulkan_py as vk
 
 from mosaic.engine.utils.lifecycle.closable import Closable
 from mosaic.engine.utils.vulkan.debug import check
+from mosaic.engine.utils.vulkan.texture import create_image_view
 
 if TYPE_CHECKING:
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
@@ -203,4 +203,3 @@ class VulkanSwapchain(Closable):
             image_view = create_image_view(device.device, img, self._swapchain_format)
 
             self._swapchain_image_views.append(image_view)
-

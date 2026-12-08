@@ -1,8 +1,15 @@
-from mosaic.engine.utils.vulkan.memory import find_memory_type
+"""Vulkan Texture Util Module."""
+
 from ctypes import byref
-from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
-from mosaic.engine.utils.vulkan.debug import check
+from typing import TYPE_CHECKING
+
 import vulkan_py as vk
+
+from mosaic.engine.utils.vulkan.debug import check
+from mosaic.engine.utils.vulkan.memory import find_memory_type
+
+if TYPE_CHECKING:
+    from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
 
 
 def create_image(

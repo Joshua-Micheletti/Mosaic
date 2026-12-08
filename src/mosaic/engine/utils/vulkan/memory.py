@@ -1,14 +1,17 @@
 """Vulkan memory utilities."""
-from mosaic.engine.utils.vulkan.transition_image_layout import transition_image_layout, ImageLayoutTransition
 
 import ctypes
-from ctypes import byref, c_void_p
+from ctypes import Array, byref, c_void_p
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import vulkan_py as vk
 
 from mosaic.engine.utils.vulkan.debug import check
+from mosaic.engine.utils.vulkan.transition_image_layout import (
+    ImageLayoutTransition,
+    transition_image_layout,
+)
 
 if TYPE_CHECKING:
     import glm
@@ -231,7 +234,27 @@ def copy_buffer(
     end_single_time_commands(command_buffers, device, command_pool)
 
 
-def copy_buffer_to_image(device, command_pool, buffer, image, width, height):
+def copy_buffer_to_image(
+    device: VulkanDevice,
+    command_pool: vk.VkCommandPool,
+    buffer: vk.VkBuffer,
+    image: vk.VkImage,
+    width: int,
+    height: int,
+) -> None:
+    """
+    Copy buffer data to an image object.
+
+    Args:
+        device (VulkanDevice): High level vulkan device object.
+        command_pool (vk.VkCommandPool): Pool of commands for submitting work.
+        buffer (vk.VkBuffer): Buffer with the data to copy from.
+        image (vk.VkImage): Image object to copy the data into.
+        width (int): Width of the region to cover.
+        height (int): Height of the region to cover.
+
+    """
+    # create an object that represents the region of data to cover
     region = vk.VkBufferImageCopy(
         bufferOffset=0,
         bufferRowLength=0,
@@ -243,11 +266,13 @@ def copy_buffer_to_image(device, command_pool, buffer, image, width, height):
             layerCount=1,
         ),
         imageOffset=vk.VkOffset3D(x=0, y=0, z=0),
-        imageExtent=vk.VkExtent3D(width=width, height=height, depth=1)
+        imageExtent=vk.VkExtent3D(width=width, height=height, depth=1),
     )
 
+    # get the command buffers after initializing them
     command_buffers = begin_single_time_commands(command_pool, device)
 
+    # transition the image layout from undefined to TRANSFER DESTINATION
     transition_image_layout(
         device=device.device,
         command_buffer=command_buffers[0],
@@ -258,8 +283,8 @@ def copy_buffer_to_image(device, command_pool, buffer, image, width, height):
             src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_NONE,
             dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
             src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-            dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT
-        )
+            dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        ),
     )
     # send the command to copy the data between buffers
     device.device.vkCmdCopyBufferToImage(
@@ -271,6 +296,7 @@ def copy_buffer_to_image(device, command_pool, buffer, image, width, height):
         region,
     )
 
+    # transition the image again from TRANSFER DESTINATION to READ ONLY
     transition_image_layout(
         device=device.device,
         command_buffer=command_buffers[0],
@@ -281,15 +307,28 @@ def copy_buffer_to_image(device, command_pool, buffer, image, width, height):
             src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
             dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_SHADER_READ_BIT,
             src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
-        )
+            dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        ),
     )
 
+    # submit the work to be executed by the GPU
     end_single_time_commands(command_buffers, device, command_pool)
 
 
+def begin_single_time_commands(
+    command_pool: vk.VkCommandPool, device: VulkanDevice
+) -> Array[vk.VkCommandBuffer]:
+    """
+    Initialize the command buffers to write commands into and later execute.
 
-def begin_single_time_commands(command_pool, device):
+    Args:
+        command_pool (vk.VkCommandPool): Pool of command buffers to create the command buffer from.
+        device (VulkanDevice): High level vulkan device object.
+
+    Returns:
+        Array[vk.VkCommandBuffer]: Array of created command buffers to fill with instructions.
+
+    """
     # allocate a command buffer for the moving operation
     allocate_info = vk.VkCommandBufferAllocateInfo(
         commandPool=command_pool,
@@ -316,8 +355,18 @@ def begin_single_time_commands(command_pool, device):
     return command_buffers
 
 
-def end_single_time_commands(command_buffers, device, command_pool):
+def end_single_time_commands(
+    command_buffers: Array[vk.VkCommandBuffer], device: VulkanDevice, command_pool: vk.VkCommandPool
+) -> None:
+    """
+    Finish writing commands to the command buffer and submit the work to the GPU.
 
+    Args:
+        command_buffers (Array[vk.VkCommandBuffer]): Command buffers to execute.
+        device (VulkanDevice): High level vulkan device object.
+        command_pool (vk.VkCommandPool): Command pool that the command buffers created from.
+
+    """
     # end the operations in the command buffer
     check(
         device.device.vkEndCommandBuffer(command_buffers[0]),

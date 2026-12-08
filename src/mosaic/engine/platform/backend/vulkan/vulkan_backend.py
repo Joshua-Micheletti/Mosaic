@@ -1,7 +1,6 @@
 """Vulkan Backend Module."""
 
 import ctypes
-from collections.abc import Callable
 from ctypes import byref, c_uint32, pointer
 from enum import IntEnum
 from typing import TYPE_CHECKING
@@ -16,6 +15,8 @@ from mosaic.engine.utils.lifecycle.closable import Closable
 from mosaic.engine.utils.vulkan.debug import check
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mosaic.engine.platform.window.window import Window
 
 UINT64_MAX = 0xFFFFFFFFFFFFFFFF

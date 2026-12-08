@@ -65,7 +65,9 @@ ignore = [
     "D212",
     "CPY001",
     "D105",
-    "D107"
+    "D107",
+    "PLR0917",
+    "PLR0913"
 ]
 
 [tool.ruff.lint.isort]
