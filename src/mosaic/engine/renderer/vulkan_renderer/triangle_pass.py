@@ -18,13 +18,11 @@ from mosaic.engine.utils.path_utils import important_directories
 from mosaic.engine.utils.vulkan.debug import check
 from mosaic.engine.utils.vulkan.memory import (
     Vertex,
-    copy_buffer_to_image,
     create_and_fill_gpu_buffer,
     create_buffer,
-    load_data_to_buffer,
 )
 from mosaic.engine.utils.vulkan.shader import load_shader_module
-from mosaic.engine.utils.vulkan.texture import create_image, create_image_view
+from mosaic.engine.utils.vulkan.texture import ImageData, create_texture_from_image
 from mosaic.engine.utils.vulkan.transition_image_layout import (
     ImageLayoutTransition,
     transition_image_layout,
@@ -94,7 +92,6 @@ class TrianglePass(RenderStage):
         self._command_pool = command_pool
         self._create_descriptor_set_layout()
         self._create_texture_image()
-        self._create_texture_image_view()
         self._create_texture_sampler()
         self._create_graphics_pipeline()
         self._create_uniform_buffers()
@@ -318,54 +315,23 @@ class TrianglePass(RenderStage):
             image_path=important_directories["textures"] / "texture.jpg", mode="RGBA"
         )
 
-        size: int = image.size[0] * image.size[1] * 4
-
-        # create the vertex buffer that is optimized for the GPU and invisible by the CPU
-        staging_buffer, staging_memory = create_buffer(
-            data_length=size,
-            device=self._device,
-            usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-            | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        )
-
-        load_data_to_buffer(data=image.tobytes(), device=self._device, buffer_memory=staging_memory)
-
+        image_size: int = image.size[0] * image.size[1] * 4
+        image_bytes = image.tobytes()
+        image_width = image.size[0]
+        image_height = image.size[1]
         image.close()
 
-        self._texture_image, self._texture_image_memory = create_image(
-            device=self._device,
-            width=image.size[0],
-            height=image.size[1],
-            format_flag=vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
-            tiling=vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
-            usage=vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSFER_DST_BIT
-            | vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_SAMPLED_BIT,
-            memory_properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-        )
-
-        copy_buffer_to_image(
-            device=self._device,
-            command_pool=self._command_pool,
-            buffer=staging_buffer,
-            image=self._texture_image,
-            width=image.size[0],
-            height=image.size[1],
-        )
-
-        self._device.device.vkDestroyBuffer(staging_buffer, None)
-        self._device.device.vkFreeMemory(staging_memory, None)
-
-    def _create_texture_image_view(self) -> None:
-        """
-        Create the image views of the texture image.
-
-        Args:
-            device (VulkanDevice): Vulkan Device.
-
-        """
-        self._texture_image_view = create_image_view(
-            device=self._device.device, texture_image=self._texture_image
+        self._texture_image, self._texture_image_view, self._texture_image_memory = (
+            create_texture_from_image(
+                device=self._device,
+                command_pool=self._command_pool,
+                tiling=vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
+                usage=vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                | vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_SAMPLED_BIT,
+                memory_properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                image_format=vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
+                image=ImageData(image_bytes, image_size, image_width, image_height),
+            )
         )
 
     def _create_texture_sampler(self) -> None:

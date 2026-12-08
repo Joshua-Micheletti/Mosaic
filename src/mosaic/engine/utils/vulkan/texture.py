@@ -1,25 +1,41 @@
 """Vulkan Texture Util Module."""
 
 from ctypes import byref
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import vulkan_py as vk
 
 from mosaic.engine.utils.vulkan.debug import check
-from mosaic.engine.utils.vulkan.memory import find_memory_type
+from mosaic.engine.utils.vulkan.memory import (
+    copy_buffer_to_image,
+    create_buffer,
+    find_memory_type,
+    load_data_to_buffer,
+)
 
 if TYPE_CHECKING:
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
+
+
+@dataclass
+class ImageData:
+    """Class for storing image information."""
+
+    data: bytes
+    size: int
+    width: int
+    height: int
 
 
 def create_image(
     device: VulkanDevice,
     width: int,
     height: int,
-    format_flag: int,
     tiling: int,
     usage: int,
     memory_properties: int,
+    image_format: vk.VkFormat = vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
 ) -> tuple[vk.VkImage, vk.VkDeviceMemory]:
     """
     Create a vulkan image based on the provided settings.
@@ -28,10 +44,10 @@ def create_image(
         device (vk.Device): Vulkan device to use for creating the image
         width (int): Width of the image
         height (int): Height of the image
-        format_flag (int): Vulkan format flag for the image
         tiling (int): Vulkan tiling flag for the image
         usage (int): Vulkan usage flag for the image
         memory_properties (int): Vulkan memory property flag for the image
+        image_format (int): Vulkan format flag for the image
 
     Returns:
         tuple[vk.VkImage, vk.VkDeviceMemory]: Created image and its associated memory
@@ -39,7 +55,7 @@ def create_image(
     """
     image_info = vk.VkImageCreateInfo(
         imageType=vk.VkImageType.VK_IMAGE_TYPE_2D,
-        format=format_flag,
+        format=image_format,
         extent=vk.VkExtent3D(width=width, height=height, depth=1),
         mipLevels=1,
         arrayLayers=1,
@@ -129,3 +145,95 @@ def create_image_view(
     )
 
     return texture_image_view
+
+
+def create_texture(
+    device: VulkanDevice,
+    width: int,
+    height: int,
+    tiling: int,
+    usage: int,
+    memory_properties: int,
+    image_format: vk.VkFormat = vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
+) -> tuple[vk.VkImage, vk.VkImageView, vk.VkDeviceMemory]:
+    """
+    Create a vulkan image, image view and image memory.
+
+    Args:
+        device (VulkanDevice): High level vulkan device object
+        width (int): Width of the image to create
+        height (int): Height of the image to create
+        tiling (int): Flags for setting up tiling
+        usage (int): Flags for specifying how the image will be used
+        memory_properties (int): Memory properties for the memory of the image
+        image_format (vk.VkFormat, optional): Format of the image.
+                                              Defaults to vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM
+
+    Returns:
+        tuple[vk.VkImage, vk.VkImageView, vk.VkDeviceMemory]: Image, Image View and Image Memory
+
+    """
+    # create the image and associated memory
+    texture_image, texture_image_memory = create_image(
+        device, width, height, tiling, usage, memory_properties, image_format
+    )
+    # create the image view from the image
+    texture_image_view = create_image_view(device.device, texture_image, image_format)
+
+    # return the created objects
+    return texture_image, texture_image_view, texture_image_memory
+
+
+def create_texture_from_image(
+    device: VulkanDevice,
+    command_pool: vk.VkCommandPool,
+    tiling: int,
+    usage: int,
+    memory_properties: int,
+    image_format: vk.VkFormat,
+    image: ImageData,
+) -> tuple[vk.VkImage, vk.VkImageView, vk.VkDeviceMemory]:
+    """
+    Create image, image view and image memory already filled with image data.
+
+    Args:
+        device (VulkanDevice): High level vulkan device object
+        command_pool (vk.VkCommandPool): Command pool for instancing commands
+        tiling (int): Flags for tiling options
+        usage (int): Flags for image usage options
+        memory_properties (int): Image memory properties
+        image_format (vk.VkFormat): Image format
+        image (ImageData): Data of the image to load
+
+    Returns:
+        tuple[vk.VkImage, vk.VkImageView, vk.VkDeviceMemory]: Image, Image View and Image Memory
+
+    """
+    # create the vertex buffer that is optimized for the GPU and invisible by the CPU
+    staging_buffer, staging_memory = create_buffer(
+        data_length=image.size,
+        device=device,
+        usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+        | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    )
+
+    load_data_to_buffer(data=image.data, device=device, buffer_memory=staging_memory)
+
+    texture_image, texture_image_view, texture_image_memory = create_texture(
+        device, image.width, image.height, tiling, usage, memory_properties, image_format
+    )
+
+    copy_buffer_to_image(
+        device=device,
+        command_pool=command_pool,
+        buffer=staging_buffer,
+        image=texture_image,
+        width=image.width,
+        height=image.height,
+    )
+
+    device.device.vkDestroyBuffer(staging_buffer, None)
+    device.device.vkFreeMemory(staging_memory, None)
+
+    return texture_image, texture_image_view, texture_image_memory
