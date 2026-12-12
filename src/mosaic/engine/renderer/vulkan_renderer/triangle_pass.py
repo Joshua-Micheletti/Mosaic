@@ -22,7 +22,7 @@ from mosaic.engine.utils.vulkan.memory import (
     create_buffer,
 )
 from mosaic.engine.utils.vulkan.shader import load_shader_module
-from mosaic.engine.utils.vulkan.texture import ImageData, create_texture_from_image
+from mosaic.engine.utils.vulkan.texture import ImageData, create_texture_from_image, create_texture
 from mosaic.engine.utils.vulkan.transition_image_layout import (
     ImageLayoutTransition,
     transition_image_layout,
@@ -81,6 +81,7 @@ class TrianglePass(RenderStage):
     _texture_image_memory: vk.VkDeviceMemory
     _texture_image_view: vk.VkImageView
     _texture_sampler: vk.VkSampler
+    _indices: list[int]
 
     def __init__(
         self, device: VulkanDevice, swapchain: VulkanSwapchain, command_pool: vk.VkCommandPool
@@ -90,6 +91,7 @@ class TrianglePass(RenderStage):
         self._device = device
         self._swapchain = swapchain
         self._command_pool = command_pool
+        self._create_depth_resources()
         self._create_descriptor_set_layout()
         self._create_texture_image()
         self._create_texture_sampler()
@@ -182,7 +184,7 @@ class TrianglePass(RenderStage):
         # self._device.device.vkCmdDraw(command_buffer, 3, 1, 0, 0)
         self._device.device.vkCmdDrawIndexed(
             command_buffer,
-            6,  # index count
+            len(self._indices),  # index count
             1,  # instance count
             0,  # first index
             0,  # vertex offset
@@ -218,7 +220,7 @@ class TrianglePass(RenderStage):
                 glm.vec3(0.0, 0.0, 0.0),
                 glm.vec3(0.0, 0.0, 1.0),
             ),
-            proj=glm.perspective(glm.radians(45.0), 1280 / 720, 0.1, 10.0),
+            proj=glm.perspectiveRH_ZO(glm.radians(45.0), 1280 / 720, 0.1, 10.0),
         )
 
         packed_ubo = ubo.to_bytes()
@@ -274,6 +276,27 @@ class TrianglePass(RenderStage):
         self._device.device.vkDestroyPipelineLayout(self._pipeline_layout, None)
         self._device.device.vkDestroyDescriptorPool(self._descriptor_pool, None)
         self._device.device.vkDestroyDescriptorSetLayout(self._descriptor_set_layout, None)
+
+    def _create_depth_resources(self) -> None:
+        depth_format = self._device.find_supported_format(
+            candidates=[
+                vk.VkFormat.VK_FORMAT_D32_SFLOAT,
+                vk.VkFormat.VK_FORMAT_D24_UNORM_S8_UINT,
+                vk.VkFormat.VK_FORMAT_D32_SFLOAT_S8_UINT,
+            ],
+            tiling=vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
+            features=vk.VkFormatFeatureFlagBits.VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        )
+
+        depth_image, depth_image_view, depth_image_memory = create_texture(
+            self._device,
+            self._swapchain.swapchain_extent.width,
+            self._swapchain.swapchain_extent.height,
+            vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
+            vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            depth_format
+        )
 
     def _create_descriptor_set_layout(self) -> None:
         ubo_layout_binding = vk.VkDescriptorSetLayoutBinding(
@@ -387,19 +410,23 @@ class TrianglePass(RenderStage):
 
         # define the variables in the vertex shader and how they are laid out in memory
         vertices = [
-            Vertex(glm.vec2(-0.5, -0.5), glm.vec3(1.0, 0.0, 0.0), glm.vec2(0.0, 0.0)),
-            Vertex(glm.vec2(0.5, -0.5), glm.vec3(0.0, 1.0, 0.0), glm.vec2(1.0, 0.0)),
-            Vertex(glm.vec2(0.5, 0.5), glm.vec3(0.0, 0.0, 1.0), glm.vec2(1.0, 1.0)),
-            Vertex(glm.vec2(-0.5, 0.5), glm.vec3(1.0, 1.0, 1.0), glm.vec2(0.0, 1.0)),
+            Vertex(glm.vec3(-0.5, -0.5, 0.0), glm.vec3(1.0, 0.0, 0.0), glm.vec2(0.0, 0.0)),
+            Vertex(glm.vec3(0.5, -0.5, 0.0), glm.vec3(0.0, 1.0, 0.0), glm.vec2(1.0, 0.0)),
+            Vertex(glm.vec3(0.5, 0.5, 0.0), glm.vec3(0.0, 0.0, 1.0), glm.vec2(1.0, 1.0)),
+            Vertex(glm.vec3(-0.5, 0.5, 0.0), glm.vec3(1.0, 1.0, 1.0), glm.vec2(0.0, 1.0)),
+            Vertex(glm.vec3(-0.5, -0.5, -0.5), glm.vec3(1.0, 0.0, 0.0), glm.vec2(0.0, 0.0)),
+            Vertex(glm.vec3(0.5, -0.5, -0.5), glm.vec3(0.0, 1.0, 0.0), glm.vec2(1.0, 0.0)),
+            Vertex(glm.vec3(0.5, 0.5, -0.5), glm.vec3(0.0, 0.0, 1.0), glm.vec2(1.0, 1.0)),
+            Vertex(glm.vec3(-0.5, 0.5, -0.5), glm.vec3(1.0, 1.0, 1.0), glm.vec2(0.0, 1.0)),
         ]
 
-        indices = [0, 1, 2, 2, 3, 0]
+        self._indices = [0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4]
 
         # pack the vertices in a byte configuration that is useful by the GPU
         packed_vertices = b"".join(
-            struct.pack("<7f", *vertex.pos, *vertex.color, *vertex.uv) for vertex in vertices
+            struct.pack("<8f", *vertex.pos, *vertex.color, *vertex.uv) for vertex in vertices
         )
-        packed_indices = struct.pack(f"<{len(indices)}I", *indices)
+        packed_indices = struct.pack(f"<{len(self._indices)}I", *self._indices)
 
         # create the vertex buffer that is optimized for the GPU and invisible by the CPU
         (self._vertex_buffer, self._vertex_buffer_memory) = create_and_fill_gpu_buffer(
@@ -419,7 +446,7 @@ class TrianglePass(RenderStage):
 
         binding = vk.VkVertexInputBindingDescription(
             binding=0,  # define the binding position
-            stride=28,  # define the length of the single data ((2 + 3 + 2) * 4)
+            stride=32,  # define the length of the single data ((3 + 3 + 2) * 4)
             # specify if the data should change per vertex or per instance
             inputRate=vk.VkVertexInputRate.VK_VERTEX_INPUT_RATE_VERTEX,
         )
@@ -427,7 +454,7 @@ class TrianglePass(RenderStage):
         bindings = (vk.VkVertexInputBindingDescription * 1)(binding)
 
         attribute_pos = vk.VkVertexInputAttributeDescription(
-            location=0, binding=0, format=vk.VkFormat.VK_FORMAT_R32G32_SFLOAT, offset=0
+            location=0, binding=0, format=vk.VkFormat.VK_FORMAT_R32G32B32_SFLOAT, offset=0
         )
 
         attribute_col = vk.VkVertexInputAttributeDescription(

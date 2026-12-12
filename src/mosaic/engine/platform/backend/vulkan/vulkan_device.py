@@ -1,4 +1,5 @@
 """Vulkan Device Module."""
+from typing import override
 
 from ctypes import byref, c_char_p, c_float, c_uint32, c_void_p, cast, pointer
 
@@ -61,12 +62,60 @@ class VulkanDevice(Closable):
         return self._physical_device_properties
 
     def __init__(self, instance: vk.Instance, surface: vk.VkSurfaceKHR) -> None:
+        self._instance = instance
         self._pick_physical_device(instance, surface)
         self._create_logical_device(instance)
 
+    @override
     def close(self) -> None:
         """Close the device."""
         self._device.vkDestroyDevice(None)
+
+    def find_supported_format(
+        self,
+        candidates: list[vk.VkFormat],
+        tiling: vk.VkImageTiling,
+        features: vk.VkFormatFeatureFlagBits,
+    ) -> vk.VkFormat:
+        """
+        Utility for finding a supported format in the physical device.
+
+        Args:
+            candidates (list[vk.VkFormat]): List of available formats to choose from
+            tiling (vk.VkImageTiling): How the tiling is set for the format
+            features (vk.VkFormatFeatureFlagBits): _description_
+
+        Raises:
+            ValueError: If the tiling provided isn't in the available options
+            RuntimeError: If no supported format was found
+
+        Returns:
+            vk.VkFormat: The best fit for a supported format
+
+        """
+        if tiling not in (
+            vk.VkImageTiling.VK_IMAGE_TILING_LINEAR,
+            vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
+        ):
+            error = f"Unsupported image tiling: {tiling}"
+            raise ValueError(error)
+
+        for format_candidate in candidates:
+            props = vk.VkFormatProperties()
+            self._instance.vkGetPhysicalDeviceFormatProperties(
+                self._physical_device, format_candidate, byref(props)
+            )
+
+            if tiling == vk.VkImageTiling.VK_IMAGE_TILING_LINEAR:
+                supported_features = props.linearTilingFeatures
+            else:
+                supported_features = props.optimalTilingFeatures
+
+            if (supported_features & features) == features:
+                return format_candidate
+
+        error = "No candidate format supports the requested tiling and features"
+        raise RuntimeError(error)
 
     def _pick_physical_device(self, instance: vk.Instance, surface: vk.VkSurfaceKHR) -> None:
         count = c_uint32(0)
