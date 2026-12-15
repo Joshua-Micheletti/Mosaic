@@ -1,6 +1,10 @@
 """Vulkan pass that owns and draws the starter triangle."""
 
 from __future__ import annotations
+from mosaic.engine.utils.vulkan.transition_image_layout import (
+    transition_image_layout,
+    ImageLayoutTransition,
+)
 
 import ctypes
 import struct
@@ -23,10 +27,6 @@ from mosaic.engine.utils.vulkan.memory import (
 )
 from mosaic.engine.utils.vulkan.shader import load_shader_module
 from mosaic.engine.utils.vulkan.texture import ImageData, create_texture_from_image, create_texture
-from mosaic.engine.utils.vulkan.transition_image_layout import (
-    ImageLayoutTransition,
-    transition_image_layout,
-)
 
 if TYPE_CHECKING:
     from _ctypes import Array
@@ -82,6 +82,10 @@ class TrianglePass(RenderStage):
     _texture_image_view: vk.VkImageView
     _texture_sampler: vk.VkSampler
     _indices: list[int]
+    _depth_image: vk.VkImage
+    _depth_image_view: vk.VkImageView
+    _depth_image_memory: vk.VkDeviceMemory
+    _depth_format: vk.VkFormat
 
     def __init__(
         self, device: VulkanDevice, swapchain: VulkanSwapchain, command_pool: vk.VkCommandPool
@@ -117,7 +121,27 @@ class TrianglePass(RenderStage):
             ),
         )
 
+        transition_image_layout(
+            device=self._device.device,
+            command_buffer=command_buffer,
+            image=self._depth_image,
+            transition=ImageLayoutTransition(
+                old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED,
+                new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+                | vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+                | vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            ),
+            image_aspect=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_DEPTH_BIT,
+        )
+
         clear_value = vk.VkClearValue(color=vk.VkClearColorValue(float32=(0.01, 0.01, 0.02, 1.0)))
+        clear_depth = vk.VkClearValue(
+            depthStencil=vk.VkClearDepthStencilValue(depth=1.0, stencil=0)
+        )
 
         rendering_attachment_info = vk.VkRenderingAttachmentInfo(
             imageView=self._swapchain.swapchain_image_views[image_index],
@@ -127,6 +151,14 @@ class TrianglePass(RenderStage):
             clearValue=clear_value,
         )
 
+        depth_attachment_info = vk.VkRenderingAttachmentInfo(
+            imageView=self._depth_image_view,
+            imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            loadOp=vk.VkAttachmentLoadOp.VK_ATTACHMENT_LOAD_OP_CLEAR,
+            storeOp=vk.VkAttachmentStoreOp.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            clearValue=clear_depth,
+        )
+
         rendering_info = vk.VkRenderingInfo(
             renderArea=vk.VkRect2D(
                 offset=vk.VkOffset2D(x=0, y=0), extent=self._swapchain.swapchain_extent
@@ -134,6 +166,7 @@ class TrianglePass(RenderStage):
             layerCount=1,
             colorAttachmentCount=1,
             pColorAttachments=pointer(rendering_attachment_info),
+            pDepthAttachment=pointer(depth_attachment_info),
         )
 
         # define the rendering commands
@@ -269,6 +302,9 @@ class TrianglePass(RenderStage):
         self._device.device.vkDestroyImage(self._texture_image, None)
         self._device.device.vkFreeMemory(self._texture_image_memory, None)
         self._device.device.vkDestroySampler(self._texture_sampler, None)
+        self._device.device.vkDestroyImageView(self._depth_image_view, None)
+        self._device.device.vkDestroyImage(self._depth_image, None)
+        self._device.device.vkFreeMemory(self._depth_image_memory, None)
         for i in range(len(self._uniform_buffers_memory)):
             self._device.device.vkDestroyBuffer(self._uniform_buffers[i], None)
             self._device.device.vkFreeMemory(self._uniform_buffers_memory[i], None)
@@ -278,7 +314,7 @@ class TrianglePass(RenderStage):
         self._device.device.vkDestroyDescriptorSetLayout(self._descriptor_set_layout, None)
 
     def _create_depth_resources(self) -> None:
-        depth_format = self._device.find_supported_format(
+        self._depth_format = self._device.find_supported_format(
             candidates=[
                 vk.VkFormat.VK_FORMAT_D32_SFLOAT,
                 vk.VkFormat.VK_FORMAT_D24_UNORM_S8_UINT,
@@ -288,14 +324,15 @@ class TrianglePass(RenderStage):
             features=vk.VkFormatFeatureFlagBits.VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT,
         )
 
-        depth_image, depth_image_view, depth_image_memory = create_texture(
+        self._depth_image, self._depth_image_view, self._depth_image_memory = create_texture(
             self._device,
             self._swapchain.swapchain_extent.width,
             self._swapchain.swapchain_extent.height,
             vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
             vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
             vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            depth_format
+            self._depth_format,
+            vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_DEPTH_BIT,
         )
 
     def _create_descriptor_set_layout(self) -> None:
@@ -522,6 +559,14 @@ class TrianglePass(RenderStage):
             lineWidth=1.0,
         )
 
+        depth_stencil = vk.VkPipelineDepthStencilStateCreateInfo(
+            depthTestEnable=vk.VK_TRUE,
+            depthWriteEnable=vk.VK_TRUE,
+            depthCompareOp=vk.VkCompareOp.VK_COMPARE_OP_LESS,
+            depthBoundsTestEnable=vk.VK_FALSE,
+            stencilTestEnable=vk.VK_FALSE
+        )
+
         # configure the pipeline to enable hardware multisampling,
         # which can help reduce aliasing artifacts
         multisample = vk.VkPipelineMultisampleStateCreateInfo(
@@ -564,7 +609,7 @@ class TrianglePass(RenderStage):
         color_formats = (c_int32 * 1)(self._swapchain.swapchain_format)
         # create the metadata for the pipeline for dynamic rendering
         pipeline_rendering_info = vk.VkPipelineRenderingCreateInfo(
-            colorAttachmentCount=len(color_formats), pColorAttachmentFormats=color_formats
+            colorAttachmentCount=len(color_formats), pColorAttachmentFormats=color_formats, depthAttachmentFormat=self._depth_format
         )
 
         # create the pipeline with all the provided info
@@ -576,6 +621,7 @@ class TrianglePass(RenderStage):
             pViewportState=pointer(viewport_state),
             pRasterizationState=pointer(rasterizer),
             pMultisampleState=pointer(multisample),
+            pDepthStencilState=pointer(depth_stencil),
             pColorBlendState=pointer(color_blend),
             pDynamicState=pointer(dynamic_state),
             layout=pipeline_layout,

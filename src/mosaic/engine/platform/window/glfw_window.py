@@ -67,7 +67,7 @@ class GLFWWindow(Window):
     def handle_resize(self) -> tuple[int, int] | None:
         current_value = self._pending_resize
 
-        self._resize = None
+        self._pending_resize = None
 
         return current_value
 

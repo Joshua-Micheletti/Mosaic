@@ -1,6 +1,6 @@
 """Vulkan Texture Util Module."""
 
-from ctypes import byref
+from ctypes import byref, pointer
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -16,7 +16,6 @@ from mosaic.engine.utils.vulkan.memory import (
 
 if TYPE_CHECKING:
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
-
 
 @dataclass
 class ImageData:
@@ -107,6 +106,7 @@ def create_image_view(
     device: vk.Device,
     texture_image: vk.VkImage,
     image_format: vk.VkFormat = vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
+    image_aspect: vk.VkImageAspectFlagBits = vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT
 ) -> vk.VkImageView:
     """
     Create the image views of the texture image.
@@ -131,7 +131,7 @@ def create_image_view(
             a=vk.VkComponentSwizzle.VK_COMPONENT_SWIZZLE_IDENTITY,
         ),
         subresourceRange=vk.VkImageSubresourceRange(
-            aspectMask=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
+            aspectMask=image_aspect,
             baseMipLevel=0,
             levelCount=1,
             baseArrayLayer=0,
@@ -155,6 +155,7 @@ def create_texture(
     usage: int,
     memory_properties: int,
     image_format: vk.VkFormat = vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
+    image_aspect: vk.VkImageAspectFlagBits = vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT
 ) -> tuple[vk.VkImage, vk.VkImageView, vk.VkDeviceMemory]:
     """
     Create a vulkan image, image view and image memory.
@@ -168,6 +169,8 @@ def create_texture(
         memory_properties (int): Memory properties for the memory of the image
         image_format (vk.VkFormat, optional): Format of the image.
                                               Defaults to vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM
+        image_aspect (vk.VkImageAspectFlagBits, optional): What will be stored in the image.
+                                    Defaults to vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT
 
     Returns:
         tuple[vk.VkImage, vk.VkImageView, vk.VkDeviceMemory]: Image, Image View and Image Memory
@@ -178,7 +181,7 @@ def create_texture(
         device, width, height, tiling, usage, memory_properties, image_format
     )
     # create the image view from the image
-    texture_image_view = create_image_view(device.device, texture_image, image_format)
+    texture_image_view = create_image_view(device.device, texture_image, image_format, image_aspect)
 
     # return the created objects
     return texture_image, texture_image_view, texture_image_memory

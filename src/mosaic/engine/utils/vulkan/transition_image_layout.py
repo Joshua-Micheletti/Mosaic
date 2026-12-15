@@ -23,6 +23,7 @@ def transition_image_layout(
     command_buffer: vk.VkCommandBuffer,
     image: vk.VkImage,
     transition: ImageLayoutTransition,
+    image_aspect: vk.VkImageAspectFlagBits = vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT
 ) -> None:
     """Record an image layout transition into a command buffer."""
     image_barrier = vk.VkImageMemoryBarrier2(
@@ -36,7 +37,7 @@ def transition_image_layout(
         dstQueueFamilyIndex=vk.VK_QUEUE_FAMILY_IGNORED,
         image=image,
         subresourceRange=vk.VkImageSubresourceRange(
-            aspectMask=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
+            aspectMask=image_aspect,
             baseMipLevel=0,
             levelCount=1,
             baseArrayLayer=0,
