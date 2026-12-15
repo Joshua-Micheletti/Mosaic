@@ -27,6 +27,7 @@ dependencies = [
     { name = "glfw" },
     { name = "pillow" },
     { name = "pyglm" },
+    { name = "pywavefront" },
     { name = "vulkan-py" },
 ]
 
@@ -41,6 +42,7 @@ requires-dist = [
     { name = "glfw", specifier = ">=2.11.0" },
     { name = "pillow", specifier = ">=13.0.0" },
     { name = "pyglm", specifier = ">=2.8.4" },
+    { name = "pywavefront", specifier = ">=1.3.3" },
     { name = "vulkan-py", specifier = ">=1.1.0" },
 ]
 
@@ -146,6 +148,14 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/15/a9/4fb9cc06a312ae8b6954821e5f84b16d1ef73791354a9946cab824400a92/pyglm-2.8.4-cp315-cp315t-musllinux_1_2_x86_64.whl", hash = "sha256:92d2655dd4ca270f51b7ac9101aec834162a056267352c5a38f8ab51039c61d9", size = 13163996, upload-time = "2026-11-19T12:32:10.459Z" },
     { url = "https://files.pythonhosted.org/packages/69/cb/e1f4301b81e811360e13ef776b2ae1764b5081ac1d6c5b593e0585df722a/pyglm-2.8.4-cp315-cp315t-win_amd64.whl", hash = "sha256:50fc7878dbce5dfa58b202e75f53c764a80c0fee887fe2a8d92c3eee336efde3", size = 1952702, upload-time = "2026-11-19T12:32:12.591Z" },
     { url = "https://files.pythonhosted.org/packages/f1/21/a5f2f1e7fdefce06e410be9e5b049faabad292905e797be9a2297dc58405/pyglm-2.8.4-cp315-cp315t-win_arm64.whl", hash = "sha256:552bbc5b5dbfe08eb3277f5fe52c7566f15aa017c22758f1e4e341cbe85d0495", size = 1712326, upload-time = "2026-11-19T12:32:13.992Z" },
+]
+
+[[package]]
+name = "pywavefront"
+version = "1.3.3"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fe/f2/db25754f3d7f948e1cb7191a393284e29bc2497dae9d8456cbf25ddac671/PyWavefront-1.3.3-py3-none-any.whl", hash = "sha256:ec79cadd046b168434b01031e574f4105f821d06cb8cf754801e4dc18076bbeb", size = 28842, upload-time = "2020-12-10T04:21:56.711Z" },
 ]
 
 [[package]]
