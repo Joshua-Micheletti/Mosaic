@@ -23,7 +23,7 @@ def transition_image_layout(
     command_buffer: vk.VkCommandBuffer,
     image: vk.VkImage,
     transition: ImageLayoutTransition,
-    image_aspect: vk.VkImageAspectFlagBits = vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT
+    image_aspect: vk.VkImageAspectFlagBits = vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
 ) -> None:
     """Record an image layout transition into a command buffer."""
     image_barrier = vk.VkImageMemoryBarrier2(

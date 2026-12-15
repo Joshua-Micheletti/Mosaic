@@ -1,7 +1,7 @@
 """Vulkan Device Module."""
-from typing import override
 
 from ctypes import byref, c_char_p, c_float, c_uint32, c_void_p, cast, pointer
+from typing import override
 
 import vulkan_py as vk
 

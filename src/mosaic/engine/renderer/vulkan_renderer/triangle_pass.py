@@ -1,10 +1,6 @@
 """Vulkan pass that owns and draws the starter triangle."""
 
 from __future__ import annotations
-from mosaic.engine.utils.vulkan.transition_image_layout import (
-    transition_image_layout,
-    ImageLayoutTransition,
-)
 
 import ctypes
 import struct
@@ -26,7 +22,11 @@ from mosaic.engine.utils.vulkan.memory import (
     create_buffer,
 )
 from mosaic.engine.utils.vulkan.shader import load_shader_module
-from mosaic.engine.utils.vulkan.texture import ImageData, create_texture_from_image, create_texture
+from mosaic.engine.utils.vulkan.texture import ImageData, create_texture, create_texture_from_image
+from mosaic.engine.utils.vulkan.transition_image_layout import (
+    ImageLayoutTransition,
+    transition_image_layout,
+)
 
 if TYPE_CHECKING:
     from _ctypes import Array
@@ -564,7 +564,7 @@ class TrianglePass(RenderStage):
             depthWriteEnable=vk.VK_TRUE,
             depthCompareOp=vk.VkCompareOp.VK_COMPARE_OP_LESS,
             depthBoundsTestEnable=vk.VK_FALSE,
-            stencilTestEnable=vk.VK_FALSE
+            stencilTestEnable=vk.VK_FALSE,
         )
 
         # configure the pipeline to enable hardware multisampling,
@@ -609,7 +609,9 @@ class TrianglePass(RenderStage):
         color_formats = (c_int32 * 1)(self._swapchain.swapchain_format)
         # create the metadata for the pipeline for dynamic rendering
         pipeline_rendering_info = vk.VkPipelineRenderingCreateInfo(
-            colorAttachmentCount=len(color_formats), pColorAttachmentFormats=color_formats, depthAttachmentFormat=self._depth_format
+            colorAttachmentCount=len(color_formats),
+            pColorAttachmentFormats=color_formats,
+            depthAttachmentFormat=self._depth_format,
         )
 
         # create the pipeline with all the provided info

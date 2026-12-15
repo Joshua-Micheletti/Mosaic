@@ -1,6 +1,6 @@
 """Vulkan Texture Util Module."""
 
-from ctypes import byref, pointer
+from ctypes import byref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -16,6 +16,7 @@ from mosaic.engine.utils.vulkan.memory import (
 
 if TYPE_CHECKING:
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
+
 
 @dataclass
 class ImageData:
@@ -106,7 +107,7 @@ def create_image_view(
     device: vk.Device,
     texture_image: vk.VkImage,
     image_format: vk.VkFormat = vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
-    image_aspect: vk.VkImageAspectFlagBits = vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT
+    image_aspect: vk.VkImageAspectFlagBits = vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
 ) -> vk.VkImageView:
     """
     Create the image views of the texture image.
@@ -115,6 +116,7 @@ def create_image_view(
         device (VulkanDevice): Vulkan Device.
         texture_image (vk.VkImage): The texture image for which to create a view.
         image_format (vk.VkFormat): The format for the image view.
+        image_aspect (vk.VkImageAspectFlagBits): How the image is used.
 
     Returns:
         vk.VkImageView: The created image view.
@@ -155,7 +157,7 @@ def create_texture(
     usage: int,
     memory_properties: int,
     image_format: vk.VkFormat = vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
-    image_aspect: vk.VkImageAspectFlagBits = vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT
+    image_aspect: vk.VkImageAspectFlagBits = vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
 ) -> tuple[vk.VkImage, vk.VkImageView, vk.VkDeviceMemory]:
     """
     Create a vulkan image, image view and image memory.
