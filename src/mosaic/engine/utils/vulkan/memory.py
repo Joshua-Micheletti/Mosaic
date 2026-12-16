@@ -19,13 +19,24 @@ if TYPE_CHECKING:
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
 
 
-@dataclass
+@dataclass(eq=False)
 class Vertex:
     """Vertex dataclass."""
 
     pos: glm.vec3
     color: glm.vec3
     uv: glm.vec2
+
+    def _key(self) -> tuple[float, ...]:
+        return tuple(
+            float(component) for vector in (self.pos, self.color, self.uv) for component in vector
+        )
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Vertex) and self._key() == other._key()
+
+    def __hash__(self) -> int:
+        return hash(self._key())
 
 
 def find_memory_type(
@@ -241,6 +252,7 @@ def copy_buffer_to_image(
     image: vk.VkImage,
     width: int,
     height: int,
+    mip_levels: int = 1,
 ) -> None:
     """
     Copy buffer data to an image object.
@@ -252,6 +264,7 @@ def copy_buffer_to_image(
         image (vk.VkImage): Image object to copy the data into.
         width (int): Width of the region to cover.
         height (int): Height of the region to cover.
+        mip_levels (int): Number of mipmaps to generate.
 
     """
     # create an object that represents the region of data to cover
@@ -285,6 +298,7 @@ def copy_buffer_to_image(
             src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
             dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         ),
+        mip_levels=mip_levels,
     )
     # send the command to copy the data between buffers
     device.device.vkCmdCopyBufferToImage(
@@ -309,6 +323,7 @@ def copy_buffer_to_image(
             src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
         ),
+        mip_levels=mip_levels,
     )
 
     # submit the work to be executed by the GPU

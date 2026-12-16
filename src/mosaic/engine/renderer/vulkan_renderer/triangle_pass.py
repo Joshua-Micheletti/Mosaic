@@ -9,6 +9,7 @@ from ctypes import byref, c_int32, c_void_p, cast, pointer
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, override
 
+import pywavefront
 import vulkan_py as vk
 from pyglm import glm
 
@@ -22,7 +23,12 @@ from mosaic.engine.utils.vulkan.memory import (
     create_buffer,
 )
 from mosaic.engine.utils.vulkan.shader import load_shader_module
-from mosaic.engine.utils.vulkan.texture import ImageData, create_texture, create_texture_from_image
+from mosaic.engine.utils.vulkan.texture import (
+    ImageData,
+    calculate_mip_levels,
+    create_texture,
+    create_texture_from_image,
+)
 from mosaic.engine.utils.vulkan.transition_image_layout import (
     ImageLayoutTransition,
     transition_image_layout,
@@ -32,6 +38,7 @@ if TYPE_CHECKING:
     from _ctypes import Array
 
     from PIL.Image import Image
+    from pywavefront.material import Material
     from vulkan_py.handles import VkDescriptorSet
 
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
@@ -99,6 +106,7 @@ class TrianglePass(RenderStage):
         self._create_descriptor_set_layout()
         self._create_texture_image()
         self._create_texture_sampler()
+        self._load_model()
         self._create_graphics_pipeline()
         self._create_uniform_buffers()
         self._create_descriptor_pool()
@@ -243,6 +251,7 @@ class TrianglePass(RenderStage):
     @override
     def update(self, frame_index: int) -> None:
         elapsed_seconds = time.perf_counter() - self._start_time
+        elapsed_seconds = 0
 
         ubo = UniformBufferObject(
             model=glm.rotate(
@@ -372,7 +381,7 @@ class TrianglePass(RenderStage):
 
     def _create_texture_image(self) -> None:
         image: Image = load_image(
-            image_path=important_directories["textures"] / "texture.jpg", mode="RGBA"
+            image_path=important_directories["textures"] / "viking_room.png", mode="RGBA"
         )
 
         image_size: int = image.size[0] * image.size[1] * 4
@@ -380,6 +389,8 @@ class TrianglePass(RenderStage):
         image_width = image.size[0]
         image_height = image.size[1]
         image.close()
+
+        mip_levels = calculate_mip_levels(image_width, image_height)
 
         self._texture_image, self._texture_image_view, self._texture_image_memory = (
             create_texture_from_image(
@@ -391,6 +402,7 @@ class TrianglePass(RenderStage):
                 memory_properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                 image_format=vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
                 image=ImageData(image_bytes, image_size, image_width, image_height),
+                mip_levels=mip_levels,
             )
         )
 
@@ -421,6 +433,72 @@ class TrianglePass(RenderStage):
         )
         self._texture_sampler = sampler
 
+    def _load_model(self) -> None:
+        scene = pywavefront.Wavefront(
+            str(important_directories["models"] / "viking_room.obj"), create_materials=True
+        )
+
+        components = {"T2F": 2, "C3F": 3, "N3F": 3, "V3F": 3}
+
+        vertices: list[Vertex] = []
+        unique_vertices: dict[Vertex, int] = {}
+        self._indices = []
+
+        materials: dict[str, Material] = scene.materials
+
+        for material in materials.values():
+            fields = material.vertex_format.split("_")
+            stride = sum(components[field] for field in fields)
+
+            for start in range(0, len(material.vertices), stride):
+                attributes = {}
+                cursor = start
+
+                for field in fields:
+                    size = components[field]
+                    attributes[field] = material.vertices[cursor : cursor + size]
+                    cursor += size
+
+                position = attributes["V3F"]
+                color = attributes.get("C3F", (1.0, 1.0, 1.0))
+                uv = attributes.get("T2F", (0.0, 0.0))
+
+                vertex = Vertex(
+                    glm.vec3(*position),
+                    glm.vec3(*color),
+                    glm.vec2(x=uv[0], y=1.0 - uv[1]),
+                )
+                vertex_index = unique_vertices.get(vertex)
+
+                if vertex_index is None:
+                    vertex_index = len(vertices)
+                    unique_vertices[vertex] = vertex_index
+                    vertices.append(vertex)
+
+                self._indices.append(vertex_index)
+
+        # pack the vertices in a byte configuration that is useful by the GPU
+        packed_vertices = b"".join(
+            struct.pack("<8f", *vertex.pos, *vertex.color, *vertex.uv) for vertex in vertices
+        )
+        packed_indices = struct.pack(f"<{len(self._indices)}I", *self._indices)
+
+        # create the vertex buffer that is optimized for the GPU and invisible by the CPU
+        (self._vertex_buffer, self._vertex_buffer_memory) = create_and_fill_gpu_buffer(
+            packed_vertices,
+            self._device,
+            vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+            self._command_pool,
+        )
+
+        # create the index buffer that is optimized for the GPU and invisible by the CPU
+        (self._index_buffer, self._index_buffer_memory) = create_and_fill_gpu_buffer(
+            packed_indices,
+            self._device,
+            vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+            self._command_pool,
+        )
+
     def _create_graphics_pipeline(self) -> None:
         # load the shaders
         vert_module = load_shader_module(
@@ -445,42 +523,6 @@ class TrianglePass(RenderStage):
         # store the stages in an array for the pipeline creation info
         stages = (vk.VkPipelineShaderStageCreateInfo * 2)(vert_stage, frag_stage)
 
-        # define the variables in the vertex shader and how they are laid out in memory
-        vertices = [
-            Vertex(glm.vec3(-0.5, -0.5, 0.0), glm.vec3(1.0, 0.0, 0.0), glm.vec2(0.0, 0.0)),
-            Vertex(glm.vec3(0.5, -0.5, 0.0), glm.vec3(0.0, 1.0, 0.0), glm.vec2(1.0, 0.0)),
-            Vertex(glm.vec3(0.5, 0.5, 0.0), glm.vec3(0.0, 0.0, 1.0), glm.vec2(1.0, 1.0)),
-            Vertex(glm.vec3(-0.5, 0.5, 0.0), glm.vec3(1.0, 1.0, 1.0), glm.vec2(0.0, 1.0)),
-            Vertex(glm.vec3(-0.5, -0.5, -0.5), glm.vec3(1.0, 0.0, 0.0), glm.vec2(0.0, 0.0)),
-            Vertex(glm.vec3(0.5, -0.5, -0.5), glm.vec3(0.0, 1.0, 0.0), glm.vec2(1.0, 0.0)),
-            Vertex(glm.vec3(0.5, 0.5, -0.5), glm.vec3(0.0, 0.0, 1.0), glm.vec2(1.0, 1.0)),
-            Vertex(glm.vec3(-0.5, 0.5, -0.5), glm.vec3(1.0, 1.0, 1.0), glm.vec2(0.0, 1.0)),
-        ]
-
-        self._indices = [0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4]
-
-        # pack the vertices in a byte configuration that is useful by the GPU
-        packed_vertices = b"".join(
-            struct.pack("<8f", *vertex.pos, *vertex.color, *vertex.uv) for vertex in vertices
-        )
-        packed_indices = struct.pack(f"<{len(self._indices)}I", *self._indices)
-
-        # create the vertex buffer that is optimized for the GPU and invisible by the CPU
-        (self._vertex_buffer, self._vertex_buffer_memory) = create_and_fill_gpu_buffer(
-            packed_vertices,
-            self._device,
-            vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-            self._command_pool,
-        )
-
-        # create the index buffer that is optimized for the GPU and invisible by the CPU
-        (self._index_buffer, self._index_buffer_memory) = create_and_fill_gpu_buffer(
-            packed_indices,
-            self._device,
-            vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-            self._command_pool,
-        )
-
         binding = vk.VkVertexInputBindingDescription(
             binding=0,  # define the binding position
             stride=32,  # define the length of the single data ((3 + 3 + 2) * 4)
@@ -495,11 +537,11 @@ class TrianglePass(RenderStage):
         )
 
         attribute_col = vk.VkVertexInputAttributeDescription(
-            location=1, binding=0, format=vk.VkFormat.VK_FORMAT_R32G32B32_SFLOAT, offset=8
+            location=1, binding=0, format=vk.VkFormat.VK_FORMAT_R32G32B32_SFLOAT, offset=12
         )
 
         attribute_uv = vk.VkVertexInputAttributeDescription(
-            location=2, binding=0, format=vk.VkFormat.VK_FORMAT_R32G32_SFLOAT, offset=20
+            location=2, binding=0, format=vk.VkFormat.VK_FORMAT_R32G32_SFLOAT, offset=24
         )
 
         attributes = (vk.VkVertexInputAttributeDescription * 3)(

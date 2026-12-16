@@ -14,10 +14,12 @@ class ImportantDirectories(TypedDict):
     assets: Path
     shaders: Path
     textures: Path
+    models: Path
 
 
 important_directories: ImportantDirectories = {
     "assets": PACKAGE_ROOT / "assets",
     "shaders": PACKAGE_ROOT / "shaders",
     "textures": PACKAGE_ROOT / "assets" / "textures",
+    "models": PACKAGE_ROOT / "assets" / "models",
 }

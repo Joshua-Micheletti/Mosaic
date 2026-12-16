@@ -24,6 +24,7 @@ def transition_image_layout(
     image: vk.VkImage,
     transition: ImageLayoutTransition,
     image_aspect: vk.VkImageAspectFlagBits = vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
+    mip_levels: int = 1,
 ) -> None:
     """Record an image layout transition into a command buffer."""
     image_barrier = vk.VkImageMemoryBarrier2(
@@ -39,7 +40,7 @@ def transition_image_layout(
         subresourceRange=vk.VkImageSubresourceRange(
             aspectMask=image_aspect,
             baseMipLevel=0,
-            levelCount=1,
+            levelCount=mip_levels,
             baseArrayLayer=0,
             layerCount=1,
         ),
