@@ -87,6 +87,7 @@ class TrianglePass(RenderStage):
     _texture_image: vk.VkImage
     _texture_image_memory: vk.VkDeviceMemory
     _texture_image_view: vk.VkImageView
+    _texture_mip_levels: int
     _texture_sampler: vk.VkSampler
     _indices: list[int]
     _depth_image: vk.VkImage
@@ -391,6 +392,7 @@ class TrianglePass(RenderStage):
         image.close()
 
         mip_levels = calculate_mip_levels(image_width, image_height)
+        self._texture_mip_levels = mip_levels
 
         self._texture_image, self._texture_image_view, self._texture_image_memory = (
             create_texture_from_image(
@@ -414,7 +416,7 @@ class TrianglePass(RenderStage):
             mipmapMode=vk.VkSamplerMipmapMode.VK_SAMPLER_MIPMAP_MODE_LINEAR,
             mipLodBias=0.0,
             minLod=0.0,
-            maxLod=0.0,
+            maxLod=float(self._texture_mip_levels - 1),
             addressModeU=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
             addressModeV=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
             addressModeW=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,

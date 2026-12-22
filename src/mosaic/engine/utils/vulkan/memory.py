@@ -253,6 +253,7 @@ def copy_buffer_to_image(
     width: int,
     height: int,
     mip_levels: int = 1,
+    transition_to_shader_read: bool = True,
 ) -> None:
     """
     Copy buffer data to an image object.
@@ -265,6 +266,7 @@ def copy_buffer_to_image(
         width (int): Width of the region to cover.
         height (int): Height of the region to cover.
         mip_levels (int): Number of mipmaps to generate.
+        transition_to_shader_read (bool): Whether to transition the image after copying.
 
     """
     # create an object that represents the region of data to cover
@@ -310,21 +312,21 @@ def copy_buffer_to_image(
         region,
     )
 
-    # transition the image again from TRANSFER DESTINATION to READ ONLY
-    transition_image_layout(
-        device=device.device,
-        command_buffer=command_buffers[0],
-        image=image,
-        transition=ImageLayoutTransition(
-            old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_SHADER_READ_BIT,
-            src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-        ),
-        mip_levels=mip_levels,
-    )
+    if transition_to_shader_read:
+        transition_image_layout(
+            device=device.device,
+            command_buffer=command_buffers[0],
+            image=image,
+            transition=ImageLayoutTransition(
+                old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_SHADER_READ_BIT,
+                src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            ),
+            mip_levels=mip_levels,
+        )
 
     # submit the work to be executed by the GPU
     end_single_time_commands(command_buffers, device, command_pool)

@@ -1,0 +1,53 @@
+"""Configuration Module."""
+
+import argparse
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+
+@dataclass(frozen=True, slots=True)
+class Config:
+    """Application configuration object."""
+
+    performance_metrics: bool = False
+
+    @classmethod
+    def from_args(cls, argv: Sequence[str] | None = None) -> Config:
+        """
+        Generate the config from the command line arguments.
+
+        Args:
+            argv (Sequence[str] | None, optional): Alternative arguments. Defaults to None.
+
+        Returns:
+            Config: Constructed config object.
+
+        """
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--performance-metrics", action="store_true")
+        args = parser.parse_args(argv)
+
+        return cls(performance_metrics=args.performance_metrics)
+
+
+CONFIG: Config | None = None
+
+
+def get_config() -> Config:
+    """
+    Get the singularly initialized config.
+
+    Raises:
+        RuntimeError: In case the config is being requested before it is initialized
+
+    Returns:
+        Config: Config object.
+
+    """
+    if CONFIG is None:
+        error = "Application config has not been initialized"
+        raise RuntimeError(error)
+    return CONFIG

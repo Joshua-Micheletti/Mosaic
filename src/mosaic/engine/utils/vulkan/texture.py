@@ -1,7 +1,7 @@
 """Vulkan Texture Util Module."""
 
 import math
-from ctypes import byref
+from ctypes import byref, pointer
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -9,8 +9,10 @@ import vulkan_py as vk
 
 from mosaic.engine.utils.vulkan.debug import check
 from mosaic.engine.utils.vulkan.memory import (
+    begin_single_time_commands,
     copy_buffer_to_image,
     create_buffer,
+    end_single_time_commands,
     find_memory_type,
     load_data_to_buffer,
 )
@@ -264,6 +266,16 @@ def create_texture_from_image(
                 f"Max: {max_mip_levels}, Given: {mip_levels}",
             )
             mip_levels = max_mip_levels
+
+    if mip_levels > 1:
+        # call used as a validation check, ignore the return value
+        device.find_supported_format(
+            [image_format],
+            vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
+            vk.VkFormatFeatureFlagBits.VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT,
+        )
+        usage |= vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+
     # create the vertex buffer that is optimized for the GPU and invisible by the CPU
     staging_buffer, staging_memory = create_buffer(
         data_length=image.size,
@@ -294,7 +306,21 @@ def create_texture_from_image(
         width=image.width,
         height=image.height,
         mip_levels=mip_levels,
+        transition_to_shader_read=mip_levels == 1,
     )
+
+    # generate the mipmaps for the texture
+    if mip_levels > 1:
+        command_buffers = begin_single_time_commands(command_pool, device)
+        generate_mipmaps(
+            device,
+            command_buffers[0],
+            texture_image,
+            image.width,
+            image.height,
+            mip_levels,
+        )
+        end_single_time_commands(command_buffers, device, command_pool)
 
     device.device.vkDestroyBuffer(staging_buffer, None)
     device.device.vkFreeMemory(staging_memory, None)
@@ -315,3 +341,135 @@ def calculate_mip_levels(width: int, height: int) -> int:
 
     """
     return math.floor(math.log2(max(width, height))) + 1
+
+
+def generate_mipmaps(
+    device: VulkanDevice,
+    command_buffer: vk.VkCommandBuffer,
+    image: vk.VkImage,
+    width: int,
+    height: int,
+    mip_levels: int,
+) -> None:
+    """
+    Generate mipmaps for the specified image.
+
+    Args:
+        device (VulkanDevice): Vulkan device wrapper object.
+        command_buffer (vk.VkCommandBuffer): Command buffer to submit job to the GPU
+        image (vk.VkImage): Vulkan image to create mipmaps of
+        width (int): Width of the image
+        height (int): Height of the image
+        mip_levels (int): Amount of mipmaps to generate
+
+    """
+    # barrier to wait on the image
+    barrier = vk.VkImageMemoryBarrier2(
+        srcStageMask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        dstStageMask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        srcAccessMask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        dstAccessMask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_READ_BIT,
+        oldLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        newLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        srcQueueFamilyIndex=vk.VK_QUEUE_FAMILY_IGNORED,
+        dstQueueFamilyIndex=vk.VK_QUEUE_FAMILY_IGNORED,
+        image=image,
+        subresourceRange=vk.VkImageSubresourceRange(
+            aspectMask=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
+            baseMipLevel=0,
+            levelCount=1,
+            baseArrayLayer=0,
+            layerCount=1,
+        ),
+    )
+
+    mip_width = width
+    mip_height = height
+
+    # iterate through all the mip levels
+    for i in range(1, mip_levels):
+        barrier.subresourceRange.baseMipLevel = i - 1
+        barrier.oldLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        barrier.newLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+        barrier.srcStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT
+        barrier.dstStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT
+        barrier.srcAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT
+        barrier.dstAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_READ_BIT
+
+        dependency_info = vk.VkDependencyInfo(
+            imageMemoryBarrierCount=1,
+            pImageMemoryBarriers=pointer(barrier),
+        )
+
+        # generate the barrier to wait
+        device.device.vkCmdPipelineBarrier2(command_buffer, byref(dependency_info))
+
+        # blit the image to the mipmap with scaling
+        blit = vk.VkImageBlit2(
+            srcSubresource=vk.VkImageSubresourceLayers(
+                aspectMask=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
+                mipLevel=i - 1,
+                baseArrayLayer=0,
+                layerCount=1,
+            ),
+            srcOffsets=(
+                vk.VkOffset3D(x=0, y=0, z=0),
+                vk.VkOffset3D(x=mip_width, y=mip_height, z=1),
+            ),
+            dstSubresource=vk.VkImageSubresourceLayers(
+                aspectMask=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
+                mipLevel=i,
+                baseArrayLayer=0,
+                layerCount=1,
+            ),
+            dstOffsets=(
+                vk.VkOffset3D(x=0, y=0, z=0),
+                vk.VkOffset3D(x=max(1, mip_width // 2), y=max(1, mip_height // 2), z=1),
+            ),
+        )
+
+        blit_info = vk.VkBlitImageInfo2(
+            srcImage=image,
+            srcImageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            dstImage=image,
+            dstImageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            regionCount=1,
+            pRegions=pointer(blit),
+            filter=vk.VkFilter.VK_FILTER_LINEAR,
+        )
+
+        # send the blit command to the GPU
+        device.device.vkCmdBlitImage2(command_buffer, byref(blit_info))
+
+        barrier.oldLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+        barrier.newLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        barrier.srcStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT
+        barrier.dstStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+        barrier.srcAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_READ_BIT
+        barrier.dstAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_SHADER_READ_BIT
+
+        dependency_info = vk.VkDependencyInfo(
+            imageMemoryBarrierCount=1,
+            pImageMemoryBarriers=pointer(barrier),
+        )
+        device.device.vkCmdPipelineBarrier2(command_buffer, byref(dependency_info))
+
+        if mip_width > 1:
+            mip_width //= 2
+        if mip_height > 1:
+            mip_height //= 2
+
+    # final transition to prepare the mips
+    barrier.subresourceRange.baseMipLevel = mip_levels - 1
+    barrier.oldLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    barrier.newLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    barrier.srcStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT
+    barrier.dstStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+    barrier.srcAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT
+    barrier.dstAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_SHADER_READ_BIT
+
+    dependency_info = vk.VkDependencyInfo(
+        imageMemoryBarrierCount=1,
+        pImageMemoryBarriers=pointer(barrier),
+    )
+    device.device.vkCmdPipelineBarrier2(command_buffer, byref(dependency_info))
