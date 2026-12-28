@@ -263,7 +263,16 @@ class TrianglePass(RenderStage):
                 glm.vec3(0.0, 0.0, 0.0),
                 glm.vec3(0.0, 0.0, 1.0),
             ),
-            proj=glm.perspectiveRH_ZO(glm.radians(45.0), 1280 / 720, 0.1, 10.0),
+            proj=glm.perspectiveRH_ZO(
+                glm.radians(45.0),
+                # Use the live swapchain extent so the projection matches the
+                # viewport on every resize (hardcoding 1280/720 distorts the
+                # image whenever the window is not at that aspect ratio).
+                self._swapchain.swapchain_extent.width
+                / self._swapchain.swapchain_extent.height,
+                0.1,
+                10.0,
+            ),
         )
 
         packed_ubo = ubo.to_bytes()

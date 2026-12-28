@@ -14,31 +14,31 @@ code is heavily commented. Good foundations.
 
 ## Bugs to fix first
 
-1. **Animation is dead** — `triangle_pass.py` `update()`:
-   `elapsed_seconds = 0` overrides the computed elapsed time, so the model
-   never rotates. One-line fix.
-2. **Hardcoded aspect ratio** — projection uses `1280/720` while the viewport
+1. **Hardcoded aspect ratio** — projection uses `1280/720` while the viewport
    comes from the live swapchain extent. Any window resize distorts the image.
    Pass the real aspect through.
-3. **Shader paths are CWD-relative** — `"./src/mosaic/shaders/triangle.vert.spv"`
+2. **Shader paths are CWD-relative** — `"./src/mosaic/shaders/triangle.vert.spv"`
    only works if you launch from the project root. Use
    `important_directories["shaders"]` (via `PACKAGE_ROOT`) and take a `Path`,
    not `str`, in `load_shader_module`.
-4. **Startup leak** — if `VulkanBackend()` or `VulkanSurface()` raises during
+3. **Startup leak** — if `VulkanBackend()` or `VulkanSurface()` raises during
    `Platform.__init__`, the window is never destroyed and `glfw.terminate()`
    never runs. Wrap construction in try/except (the `hasattr` checks in
    `Platform.close()` are a symptom; make construction atomic instead).
-5. **Misleading `frame_index` in `update()`** — the backend actually passes the
+4. **Misleading `frame_index` in `update()`** — the backend actually passes the
    *image* index to `update_frame()`, and the UBO/descriptor indexing happens
    to match because of that. It works, but rename it or the next person will
    "fix" it into a real bug.
-6. **Stale config** — `pyproject.toml` isort still says
+5. **Stale config** — `pyproject.toml` isort still says
    `known-first-party = ["myproject"]`, and the project description is still
    "Add your description here".
 
+Note: `elapsed_seconds = 0` in `triangle_pass.py` `update()` is intentional
+(the user pinned the animation to not move) — not a bug.
+
 ## Design changes
 
-7. **Split `TrianglePass` (~830 lines) apart.** It currently mixes four
+6. **Split `TrianglePass` (~830 lines) apart.** It currently mixes four
    responsibilities: OBJ/texture asset loading, depth resource creation,
    pipeline creation, and draw recording. Extract:
    - a `Mesh`/`Model` asset class (the `_load_model` dedup logic is reusable),
@@ -47,7 +47,7 @@ code is heavily commented. Good foundations.
 
    Without this, rendering a second textured model means copy-pasting most of
    the class.
-8. **Simplify the abstraction stack.** `Application` → `Engine` → `Renderer` →
+7. **Simplify the abstraction stack.** `Application` → `Engine` → `Renderer` →
    `RenderDriver` → `VulkanRenderer` is five layers, but:
    - `Application` and `Engine` are near-identical (and `Application.close()`
      still has a commented-out leftover),
@@ -55,19 +55,19 @@ code is heavily commented. Good foundations.
    - `Renderer` exists only to attach one `@measure` decorator.
 
    Collapse to one or two classes — the indirection isn't buying anything yet.
-9. **Own GPU resources with RAII-style handles.** Every class hand-maintains
+8. **Own GPU resources with RAII-style handles.** Every class hand-maintains
    destroy lists in `close()` with strict ordering assumptions (pipeline before
    layout, views before images, …). A small `GpuObject` wrapper
    (or context-manager pattern) that destroys on release would eliminate a
    whole class of leak/use-after-free bugs as the engine grows.
-10. **`RenderStage.resize()` is dead code** — `VulkanRenderer.resize()` never
+9. **`RenderStage.resize()` is dead code** — `VulkanRenderer.resize()` never
     calls it (passes get fully recreated instead), and the `resize(width,
     height)` parameters are ignored everywhere. Either wire it up (much cheaper
     than recreating passes) or delete it.
-11. **Replace `print()` with `logging`** — GPU name, validation messages, and
+10. **Replace `print()` with `logging`** — GPU name, validation messages, and
     perf metrics all print. Validation spam in particular deserves level
     control.
-12. **Add a pipeline cache** — the pipeline is created with `VkPipelineCache(0)`;
+11. **Add a pipeline cache** — the pipeline is created with `VkPipelineCache(0)`;
     shader recompilation on every launch will be slow once there are more
     pipelines.
 
@@ -86,6 +86,6 @@ code is heavily commented. Good foundations.
 
 ## Priority
 
-Biggest bang for the buck: fix items 1–3 (one-liners), then item 7 (split the
+Biggest bang for the buck: fix items 1–2 (one-liners), then item 6 (split the
 pass) before adding any new rendering features — everything else gets harder
 the more the monolith grows.

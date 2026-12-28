@@ -91,10 +91,11 @@ Preserve this when touching startup or teardown.
 
 ## Current priorities (from REVIEW.md, 2026-12-28)
 
-1. Quick fixes: dead animation (`elapsed_seconds = 0` in `triangle_pass.py`
-   `update()`), hardcoded `1280/720` aspect ratio, CWD-relative shader paths,
+1. Quick fixes: hardcoded `1280/720` aspect ratio, CWD-relative shader paths,
    startup leak in `Platform.__init__`, misleading `frame_index`, stale
    pyproject isort config (`known-first-party = ["myproject"]`).
+   Note: `elapsed_seconds = 0` in `triangle_pass.py` is intentional
+   (animation pinned off) — do not "fix" it.
 2. Split `triangle_pass.py` into reusable `Mesh`/`Model`/`Texture` asset
    classes and a pipeline-builder helper.
 3. Collapse the 5-layer abstraction stack (Application/Engine/Renderer/
