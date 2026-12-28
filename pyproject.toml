@@ -1,7 +1,7 @@
 [project]
 name = "mosaic"
 version = "0.1.0"
-description = "Add your description here"
+description = "A general-purpose Vulkan rendering engine in Python, with an incline towards making games"
 readme = "README.md"
 authors = [
     { name = "Joshua-Micheletti", email = "joshua.e.n.micheletti@gmail.com" }
@@ -74,7 +74,7 @@ ignore = [
 [tool.ruff.lint.isort]
 combine-as-imports = true
 force-single-line = false
-known-first-party = ["myproject"]
+known-first-party = ["mosaic"]
 
 [tool.ruff.lint.pydocstyle]
 ignore-decorators = ["property"]

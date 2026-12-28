@@ -12,18 +12,9 @@ a Slang → SPIR-V shader pipeline. The layering
 (`platform / backend / renderer / render stages / utils`) is clean and the
 code is heavily commented. Good foundations.
 
-## Bugs to fix first
-
-1. **Stale config** — `pyproject.toml` isort still says
-   `known-first-party = ["myproject"]`, and the project description is still
-   "Add your description here".
-
-Note: `elapsed_seconds = 0` in `triangle_pass.py` `update()` is intentional
-(the user pinned the animation to not move) — not a bug.
-
 ## Design changes
 
-2. **Split `TrianglePass` (~830 lines) apart.** It currently mixes four
+1. **Split `TrianglePass` (~830 lines) apart.** It currently mixes four
    responsibilities: OBJ/texture asset loading, depth resource creation,
    pipeline creation, and draw recording. Extract:
    - a `Mesh`/`Model` asset class (the `_load_model` dedup logic is reusable),
@@ -32,7 +23,7 @@ Note: `elapsed_seconds = 0` in `triangle_pass.py` `update()` is intentional
 
    Without this, rendering a second textured model means copy-pasting most of
    the class.
-3. **Simplify the abstraction stack.** `Application` → `Engine` → `Renderer` →
+2. **Simplify the abstraction stack.** `Application` → `Engine` → `Renderer` →
    `RenderDriver` → `VulkanRenderer` is five layers, but:
    - `Application` and `Engine` are near-identical (and `Application.close()`
      still has a commented-out leftover),
@@ -40,19 +31,19 @@ Note: `elapsed_seconds = 0` in `triangle_pass.py` `update()` is intentional
    - `Renderer` exists only to attach one `@measure` decorator.
 
    Collapse to one or two classes — the indirection isn't buying anything yet.
-4. **Own GPU resources with RAII-style handles.** Every class hand-maintains
+3. **Own GPU resources with RAII-style handles.** Every class hand-maintains
    destroy lists in `close()` with strict ordering assumptions (pipeline before
    layout, views before images, …). A small `GpuObject` wrapper
    (or context-manager pattern) that destroys on release would eliminate a
    whole class of leak/use-after-free bugs as the engine grows.
-5. **`RenderStage.resize()` is dead code** — `VulkanRenderer.resize()` never
+4. **`RenderStage.resize()` is dead code** — `VulkanRenderer.resize()` never
     calls it (passes get fully recreated instead), and the `resize(width,
     height)` parameters are ignored everywhere. Either wire it up (much cheaper
     than recreating passes) or delete it.
-6. **Replace `print()` with `logging`** — GPU name, validation messages, and
+5. **Replace `print()` with `logging`** — GPU name, validation messages, and
     perf metrics all print. Validation spam in particular deserves level
     control.
-7. **Add a pipeline cache** — the pipeline is created with `VkPipelineCache(0)`;
+6. **Add a pipeline cache** — the pipeline is created with `VkPipelineCache(0)`;
     shader recompilation on every launch will be slow once there are more
     pipelines.
 
@@ -71,9 +62,9 @@ Note: `elapsed_seconds = 0` in `triangle_pass.py` `update()` is intentional
 
 ## Priority
 
-Biggest bang for the buck: fix item 1 (stale config, trivial), then item 2
-(split the pass) before adding any new rendering features — everything else
-gets harder the more the monolith grows.
+Biggest bang for the buck: item 1 (split the pass) before adding any new
+rendering features — everything else gets harder the more the monolith grows.
+All quick-fix bugs are done; what remains are design changes and polish.
 
 ## Fixed
 
@@ -91,3 +82,5 @@ gets harder the more the monolith grows.
   `RenderStage.update`, `VulkanRenderer._update_render_stages`, and
   `TrianglePass.update`, with a comment explaining the per-image indexing
   (fixed 2026-12-28).
+- ~~Stale config~~ — `known-first-party = ["mosaic"]` and a real project
+  description in `pyproject.toml` (fixed 2026-12-28).

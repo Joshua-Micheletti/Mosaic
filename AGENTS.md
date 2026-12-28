@@ -110,20 +110,22 @@ Preserve this when touching startup or teardown.
 
 ## Current priorities (from REVIEW.md, 2026-12-28)
 
-1. Quick fix: stale pyproject isort config (`known-first-party = ["myproject"]`).
-   Note: `elapsed_seconds = 0` in `triangle_pass.py` is intentional
-   (animation pinned off) — do not "fix" it.
-   (Fixed 2026-12-28: aspect ratio from live swapchain extent; shader paths
-   via `important_directories["shaders"]` — keep new asset paths
-   package-relative; `Platform.__init__` is atomic with try/except unwind —
-   keep new Platform construction inside that try block; `update()` takes
-   `image_index`, not a frame counter — per-image UBO/descriptor indexing is
-   intentional.)
-2. Split `triangle_pass.py` into reusable `Mesh`/`Model`/`Texture` asset
-   classes and a pipeline-builder helper.
-3. Collapse the 5-layer abstraction stack (Application/Engine/Renderer/
-   RenderDriver/VulkanRenderer) — several layers add no value yet.
-4. Then: RAII-style GPU resource handles, logging instead of `print()`,
-   pipeline cache, test scaffolding.
+All quick-fix bugs are done (2026-12-28). Standing notes from those fixes:
 
-Do these in order; the refactor steps get harder as the monolith grows.
+- `elapsed_seconds = 0` in `triangle_pass.py` is intentional (animation
+  pinned off) — do not "fix" it.
+- Asset/shader paths resolve via `important_directories`/`PACKAGE_ROOT` —
+  keep new paths package-relative.
+- `Platform.__init__` is atomic with try/except unwind — keep new Platform
+  construction inside that try block.
+- `update()` takes `image_index`, not a frame counter — per-image
+  UBO/descriptor indexing is intentional.
+
+Next up, in order (the refactor steps get harder as the monolith grows):
+
+1. Split `triangle_pass.py` into reusable `Mesh`/`Model`/`Texture` asset
+   classes and a pipeline-builder helper.
+2. Collapse the 5-layer abstraction stack (Application/Engine/Renderer/
+   RenderDriver/VulkanRenderer) — several layers add no value yet.
+3. Then: RAII-style GPU resource handles, logging instead of `print()`,
+   pipeline cache, test scaffolding.
