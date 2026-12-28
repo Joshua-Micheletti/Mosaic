@@ -11,6 +11,10 @@ now evolving toward game development. Dynamic rendering + synchronization2
 (Vulkan 1.3), Slang shaders compiled to SPIR-V, src-layout package under
 `src/mosaic`, dependencies managed with `uv`.
 
+**Multi-backend goal:** the engine is meant to eventually support rendering
+backends beyond Vulkan. Keep asset/resource classes API-agnostic (see
+Conventions) so a future backend can consume the same assets.
+
 ## Commands
 
 ```powershell
@@ -52,16 +56,23 @@ src/mosaic/
     renderer/
       renderer.py                Renderer (wraps driver, attaches @measure)
       render_driver.py           RenderDriver abstraction
+      assets/                    API-agnostic asset data: Vertex, Mesh, Model,
+                                 Texture (no GPU handles — multi-backend)
       vulkan_renderer/           VulkanRenderer + per-pass classes
-        triangle_pass.py         ~830-line monolith: assets, depth, pipeline,
-                                 draw recording for the demo scene
+        scene_pass.py            ScenePass: assets, UBOs, descriptors, depth,
+                                 draw recording
+        vulkan_mesh.py           VulkanMesh: GPU buffers for a Mesh + the
+                                 shared MESH_VERTEX_BINDINGS/ATTRIBUTES
+        vulkan_texture.py        VulkanTexture: GPU image/view/sampler
+        ubo.py                   UniformBufferObject
     utils/
       config.py                  global mutable CONFIG (known wart)
       path_utils.py              PACKAGE_ROOT / important_directories
       lifecycle/                 Closable, Resizable, Runnable protocols
       media/image/               image loading (Pillow)
       telemetry/                 performance measurement
-      vulkan/                    check(), memory, shader, texture, layout helpers
+      vulkan/                    check(), memory, shader, texture, pipeline,
+                                 layout helpers
 ```
 
 Startup/shutdown ownership: `Application → Engine → Platform → Window/Backend`.
@@ -72,12 +83,18 @@ Preserve this when touching startup or teardown.
 - Package-qualified imports (`from mosaic.engine...`), never relative.
 - Keep raw Vulkan/GLFW calls confined to `platform/` and `backend/vulkan/`;
   higher layers use the wrappers.
+- **Assets are API-agnostic.** `engine/renderer/assets/` holds pure CPU-side
+  data (mesh vertices/indices, texture pixels) with no Vulkan types or GPU
+  handles. Backend-specific GPU objects (buffers, images, samplers) live in
+  backend packages — currently `renderer/vulkan_renderer/` (`VulkanMesh`,
+  `VulkanTexture`, …) — mirroring the `RenderDriver`/`VulkanRenderer` split.
+  A future backend adds its own wrappers and reuses the same assets.
 - Wrap Vulkan calls with `check(...)` from the vulkan utils; follow the
   existing ctypes/vk.* struct pattern in the backend layer.
 - Ownership/lifecycle: every allocating object implements `close()`; parents
   destroy children in reverse creation order.
 - Decorate every overridden method with `@override` (from `typing`, already
-  used in the codebase, e.g. `triangle_pass.py`). When adding a new method
+  used in the codebase, e.g. `scene_pass.py`). When adding a new method
   that overrides a base-class method, add the decorator in the same change.
 - Python 3.14 target (`requires-python >= 3.14`), line length 100,
   ruff `select = ALL` with a curated ignore list. Don't silence new rules
@@ -112,7 +129,7 @@ Preserve this when touching startup or teardown.
 
 All quick-fix bugs are done (2026-12-28). Standing notes from those fixes:
 
-- `elapsed_seconds = 0` in `triangle_pass.py` is intentional (animation
+- `elapsed_seconds = 0` in `scene_pass.py` is intentional (animation
   pinned off) — do not "fix" it.
 - Asset/shader paths resolve via `important_directories`/`PACKAGE_ROOT` —
   keep new paths package-relative.
@@ -121,11 +138,11 @@ All quick-fix bugs are done (2026-12-28). Standing notes from those fixes:
 - `update()` takes `image_index`, not a frame counter — per-image
   UBO/descriptor indexing is intentional.
 
-Next up, in order (the refactor steps get harder as the monolith grows):
+The `triangle_pass.py` split is done (2026-12-28): the pass is now
+`scene_pass.py` (`ScenePass`), with API-agnostic assets in `renderer/assets/`
+and Vulkan GPU wrappers in `vulkan_renderer/`. Next up, in order:
 
-1. Split `triangle_pass.py` into reusable `Mesh`/`Model`/`Texture` asset
-   classes and a pipeline-builder helper.
-2. Collapse the 5-layer abstraction stack (Application/Engine/Renderer/
+1. Collapse the 5-layer abstraction stack (Application/Engine/Renderer/
    RenderDriver/VulkanRenderer) — several layers add no value yet.
-3. Then: RAII-style GPU resource handles, logging instead of `print()`,
+2. Then: RAII-style GPU resource handles, logging instead of `print()`,
    pipeline cache, test scaffolding.

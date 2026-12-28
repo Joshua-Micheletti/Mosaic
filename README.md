@@ -45,14 +45,15 @@ src/mosaic/
   engine/
     core/                 Application and Engine lifecycle
     platform/             GLFW window and the Vulkan backend
-    renderer/             render drivers and passes
+    renderer/             API-agnostic assets, render drivers and passes
     utils/                Vulkan helpers, lifecycle, telemetry
 ```
 
 ## Roadmap
 
 - Path tracing
-- Reusable mesh/model/texture asset system (splitting the starter pass)
+- Multiple rendering backends — assets stay backend-agnostic; Vulkan is the
+  first implementation
 - Camera system and game-oriented engine features
 
 ## License

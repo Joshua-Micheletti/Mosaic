@@ -8,7 +8,7 @@ import vulkan_py as vk
 
 from mosaic.engine.platform.backend.vulkan.vulkan_backend import DrawFrameStatus
 from mosaic.engine.renderer.render_driver import RenderDriver
-from mosaic.engine.renderer.vulkan_renderer.triangle_pass import TrianglePass
+from mosaic.engine.renderer.vulkan_renderer.scene_pass import ScenePass
 from mosaic.engine.renderer.vulkan_renderer.vulkan_command_pool import VulkanCommandPool
 from mosaic.engine.utils.vulkan.debug import check
 
@@ -26,7 +26,7 @@ class VulkanRenderer(RenderDriver):
             backend.device, len(backend.swapchain.swapchain_images)
         )
         self._passes: list[RenderStage] = [
-            TrianglePass(backend.device, backend.swapchain, self._command_pool.command_pool)
+            ScenePass(backend.device, backend.swapchain, self._command_pool.command_pool)
         ]
         self._record_command_buffers()
 
@@ -62,7 +62,7 @@ class VulkanRenderer(RenderDriver):
             self._backend.device, len(self._backend.swapchain.swapchain_images)
         )
         self._passes = [
-            TrianglePass(
+            ScenePass(
                 self._backend.device, self._backend.swapchain, self._command_pool.command_pool
             )
         ]

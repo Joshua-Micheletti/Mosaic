@@ -1,34 +1,31 @@
-"""Vulkan pass that owns and draws the starter triangle."""
+"""Vulkan pass that owns the scene assets and records its draw."""
 
 from __future__ import annotations
 
 import ctypes
-import struct
 import time
-from ctypes import byref, c_int32, c_void_p, cast, pointer
-from dataclasses import dataclass
+from ctypes import byref, pointer
 from typing import TYPE_CHECKING, Any, override
 
-import pywavefront
 import vulkan_py as vk
 from pyglm import glm
 
+from mosaic.engine.renderer.assets.model import Model
+from mosaic.engine.renderer.assets.texture import Texture
+from mosaic.engine.renderer.vulkan_renderer.ubo import UniformBufferObject
+from mosaic.engine.renderer.vulkan_renderer.vulkan_mesh import (
+    MESH_VERTEX_ATTRIBUTES,
+    MESH_VERTEX_BINDINGS,
+    VulkanMesh,
+)
 from mosaic.engine.renderer.vulkan_renderer.vulkan_render_stage import RenderStage
-from mosaic.engine.utils.media.image.image import load_image
+from mosaic.engine.renderer.vulkan_renderer.vulkan_texture import VulkanTexture
 from mosaic.engine.utils.path_utils import important_directories
 from mosaic.engine.utils.vulkan.debug import check
-from mosaic.engine.utils.vulkan.memory import (
-    Vertex,
-    create_and_fill_gpu_buffer,
-    create_buffer,
-)
+from mosaic.engine.utils.vulkan.graphics_pipeline import create_graphics_pipeline
+from mosaic.engine.utils.vulkan.memory import create_buffer
 from mosaic.engine.utils.vulkan.shader import load_shader_module
-from mosaic.engine.utils.vulkan.texture import (
-    ImageData,
-    calculate_mip_levels,
-    create_texture,
-    create_texture_from_image,
-)
+from mosaic.engine.utils.vulkan.texture import create_texture
 from mosaic.engine.utils.vulkan.transition_image_layout import (
     ImageLayoutTransition,
     transition_image_layout,
@@ -36,42 +33,16 @@ from mosaic.engine.utils.vulkan.transition_image_layout import (
 
 if TYPE_CHECKING:
     from _ctypes import Array
+    from pathlib import Path
 
-    from PIL.Image import Image
-    from pywavefront.material import Material
     from vulkan_py.handles import VkDescriptorSet
 
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
     from mosaic.engine.platform.backend.vulkan.vulkan_swapchain import VulkanSwapchain
 
 
-@dataclass(slots=True)
-class UniformBufferObject:
-    """Basic UBO class."""
-
-    model: glm.mat4
-    view: glm.mat4
-    proj: glm.mat4
-
-    def to_bytes(self) -> bytes:
-        """
-        Pack the data from the dataclass into GPU readable bytes.
-
-        Returns:
-            bytes: Contiguous bytes representing the UBO data.
-
-        """
-        values = (
-            float(matrix[column][row])
-            for matrix in (self.model, self.view, self.proj)
-            for column in range(4)
-            for row in range(4)
-        )
-        return struct.pack("<48f", *values)
-
-
-class TrianglePass(RenderStage):
-    """Create the triangle's Vulkan resources and record its draw."""
+class ScenePass(RenderStage):
+    """Create the scene's Vulkan resources and record its draw."""
 
     _pipeline_layout: vk.VkPipelineLayout
     _pipeline: vk.VkPipeline
@@ -84,30 +55,37 @@ class TrianglePass(RenderStage):
     _start_time: float
     _descriptor_pool: vk.VkDescriptorPool
     _descriptor_set_layout: vk.VkDescriptorSetLayout
-    _texture_image: vk.VkImage
-    _texture_image_memory: vk.VkDeviceMemory
-    _texture_image_view: vk.VkImageView
-    _texture_mip_levels: int
-    _texture_sampler: vk.VkSampler
-    _indices: list[int]
+    _model: Model
+    _texture: Texture
+    _gpu_mesh: VulkanMesh
+    _gpu_texture: VulkanTexture
     _depth_image: vk.VkImage
     _depth_image_view: vk.VkImageView
     _depth_image_memory: vk.VkDeviceMemory
     _depth_format: vk.VkFormat
 
     def __init__(
-        self, device: VulkanDevice, swapchain: VulkanSwapchain, command_pool: vk.VkCommandPool
+        self,
+        device: VulkanDevice,
+        swapchain: VulkanSwapchain,
+        command_pool: vk.VkCommandPool,
+        model_path: Path = important_directories["models"] / "viking_room.obj",
+        texture_path: Path = important_directories["textures"] / "viking_room.png",
     ) -> None:
         self._start_time = time.perf_counter()
 
         self._device = device
         self._swapchain = swapchain
         self._command_pool = command_pool
+
+        # load the CPU-side asset data, then upload it to the GPU
+        self._model = Model.from_file(model_path)
+        self._texture = Texture.from_file(texture_path)
+        self._gpu_mesh = VulkanMesh(device, command_pool, self._model.mesh)
+        self._gpu_texture = VulkanTexture(device, command_pool, self._texture)
+
         self._create_depth_resources()
         self._create_descriptor_set_layout()
-        self._create_texture_image()
-        self._create_texture_sampler()
-        self._load_model()
         self._create_graphics_pipeline()
         self._create_uniform_buffers()
         self._create_descriptor_pool()
@@ -188,7 +166,7 @@ class TrianglePass(RenderStage):
             self._pipeline,
         )
 
-        vertex_buffers = (vk.VkBuffer * 1)(self._vertex_buffer)
+        vertex_buffers = (vk.VkBuffer * 1)(self._gpu_mesh.vertex_buffer)
         offsets = (ctypes.c_uint64 * 1)(0)
 
         self._device.device.vkCmdBindVertexBuffers(
@@ -200,7 +178,7 @@ class TrianglePass(RenderStage):
         )
 
         self._device.device.vkCmdBindIndexBuffer(
-            command_buffer, self._index_buffer, 0, vk.VkIndexType.VK_INDEX_TYPE_UINT32
+            command_buffer, self._gpu_mesh.index_buffer, 0, vk.VkIndexType.VK_INDEX_TYPE_UINT32
         )
 
         # set the dynamic states for the pipeline
@@ -226,7 +204,7 @@ class TrianglePass(RenderStage):
         # self._device.device.vkCmdDraw(command_buffer, 3, 1, 0, 0)
         self._device.device.vkCmdDrawIndexed(
             command_buffer,
-            len(self._indices),  # index count
+            self._gpu_mesh.index_count,  # index count
             1,  # instance count
             0,  # first index
             0,  # vertex offset
@@ -314,14 +292,9 @@ class TrianglePass(RenderStage):
     @override
     def close(self) -> None:
         """Release resources owned by this pass."""
-        self._device.device.vkDestroyBuffer(self._vertex_buffer, None)
-        self._device.device.vkFreeMemory(self._vertex_buffer_memory, None)
-        self._device.device.vkDestroyBuffer(self._index_buffer, None)
-        self._device.device.vkFreeMemory(self._index_buffer_memory, None)
-        self._device.device.vkDestroyImageView(self._texture_image_view, None)
-        self._device.device.vkDestroyImage(self._texture_image, None)
-        self._device.device.vkFreeMemory(self._texture_image_memory, None)
-        self._device.device.vkDestroySampler(self._texture_sampler, None)
+        self._gpu_mesh.close()
+        self._gpu_texture.close()
+        self._texture.close()
         self._device.device.vkDestroyImageView(self._depth_image_view, None)
         self._device.device.vkDestroyImage(self._depth_image, None)
         self._device.device.vkFreeMemory(self._depth_image_memory, None)
@@ -390,127 +363,6 @@ class TrianglePass(RenderStage):
         )
         self._descriptor_set_layout = descriptor_set_layout
 
-    def _create_texture_image(self) -> None:
-        image: Image = load_image(
-            image_path=important_directories["textures"] / "viking_room.png", mode="RGBA"
-        )
-
-        image_size: int = image.size[0] * image.size[1] * 4
-        image_bytes = image.tobytes()
-        image_width = image.size[0]
-        image_height = image.size[1]
-        image.close()
-
-        mip_levels = calculate_mip_levels(image_width, image_height)
-        self._texture_mip_levels = mip_levels
-
-        self._texture_image, self._texture_image_view, self._texture_image_memory = (
-            create_texture_from_image(
-                device=self._device,
-                command_pool=self._command_pool,
-                tiling=vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
-                usage=vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSFER_DST_BIT
-                | vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_SAMPLED_BIT,
-                memory_properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                image_format=vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
-                image=ImageData(image_bytes, image_size, image_width, image_height),
-                mip_levels=mip_levels,
-            )
-        )
-
-    def _create_texture_sampler(self) -> None:
-
-        sampler_info = vk.VkSamplerCreateInfo(
-            magFilter=vk.VkFilter.VK_FILTER_LINEAR,
-            minFilter=vk.VkFilter.VK_FILTER_LINEAR,
-            mipmapMode=vk.VkSamplerMipmapMode.VK_SAMPLER_MIPMAP_MODE_LINEAR,
-            mipLodBias=0.0,
-            minLod=0.0,
-            maxLod=float(self._texture_mip_levels - 1),
-            addressModeU=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
-            addressModeV=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
-            addressModeW=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
-            anisotropyEnable=vk.VK_TRUE,
-            maxAnisotropy=self._device.physical_device_properties.limits.maxSamplerAnisotropy,
-            compareEnable=vk.VK_FALSE,
-            compareOp=vk.VkCompareOp.VK_COMPARE_OP_ALWAYS,
-            borderColor=vk.VkBorderColor.VK_BORDER_COLOR_INT_OPAQUE_BLACK,
-            unnormalizedCoordinates=vk.VK_FALSE,
-        )
-
-        sampler = vk.VkSampler()
-        check(
-            self._device.device.vkCreateSampler(sampler_info, None, byref(sampler)),
-            "vkCreateSampler",
-        )
-        self._texture_sampler = sampler
-
-    def _load_model(self) -> None:
-        scene = pywavefront.Wavefront(
-            str(important_directories["models"] / "viking_room.obj"), create_materials=True
-        )
-
-        components = {"T2F": 2, "C3F": 3, "N3F": 3, "V3F": 3}
-
-        vertices: list[Vertex] = []
-        unique_vertices: dict[Vertex, int] = {}
-        self._indices = []
-
-        materials: dict[str, Material] = scene.materials
-
-        for material in materials.values():
-            fields = material.vertex_format.split("_")
-            stride = sum(components[field] for field in fields)
-
-            for start in range(0, len(material.vertices), stride):
-                attributes = {}
-                cursor = start
-
-                for field in fields:
-                    size = components[field]
-                    attributes[field] = material.vertices[cursor : cursor + size]
-                    cursor += size
-
-                position = attributes["V3F"]
-                color = attributes.get("C3F", (1.0, 1.0, 1.0))
-                uv = attributes.get("T2F", (0.0, 0.0))
-
-                vertex = Vertex(
-                    glm.vec3(*position),
-                    glm.vec3(*color),
-                    glm.vec2(x=uv[0], y=1.0 - uv[1]),
-                )
-                vertex_index = unique_vertices.get(vertex)
-
-                if vertex_index is None:
-                    vertex_index = len(vertices)
-                    unique_vertices[vertex] = vertex_index
-                    vertices.append(vertex)
-
-                self._indices.append(vertex_index)
-
-        # pack the vertices in a byte configuration that is useful by the GPU
-        packed_vertices = b"".join(
-            struct.pack("<8f", *vertex.pos, *vertex.color, *vertex.uv) for vertex in vertices
-        )
-        packed_indices = struct.pack(f"<{len(self._indices)}I", *self._indices)
-
-        # create the vertex buffer that is optimized for the GPU and invisible by the CPU
-        (self._vertex_buffer, self._vertex_buffer_memory) = create_and_fill_gpu_buffer(
-            packed_vertices,
-            self._device,
-            vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-            self._command_pool,
-        )
-
-        # create the index buffer that is optimized for the GPU and invisible by the CPU
-        (self._index_buffer, self._index_buffer_memory) = create_and_fill_gpu_buffer(
-            packed_indices,
-            self._device,
-            vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-            self._command_pool,
-        )
-
     def _create_graphics_pipeline(self) -> None:
         # load the shaders (paths are package-relative, so the engine can be
         # launched from any working directory)
@@ -518,57 +370,33 @@ class TrianglePass(RenderStage):
         vert_module = load_shader_module(self._device.device, shader_dir / "triangle.vert.spv")
         frag_module = load_shader_module(self._device.device, shader_dir / "triangle.frag.spv")
 
-        # set the shaders in the pipeline stage
-        vert_stage = vk.VkPipelineShaderStageCreateInfo(
-            stage=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_VERTEX_BIT,
-            module=vert_module,
-            pName=b"main",
-        )
-        frag_stage = vk.VkPipelineShaderStageCreateInfo(
-            stage=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_FRAGMENT_BIT,
-            module=frag_module,
-            pName=b"main",
-        )
-
-        # store the stages in an array for the pipeline creation info
-        stages = (vk.VkPipelineShaderStageCreateInfo * 2)(vert_stage, frag_stage)
-
-        binding = vk.VkVertexInputBindingDescription(
-            binding=0,  # define the binding position
-            stride=32,  # define the length of the single data ((3 + 3 + 2) * 4)
-            # specify if the data should change per vertex or per instance
-            inputRate=vk.VkVertexInputRate.VK_VERTEX_INPUT_RATE_VERTEX,
+        stages = (
+            vk.VkPipelineShaderStageCreateInfo(
+                stage=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_VERTEX_BIT,
+                module=vert_module,
+                pName=b"main",
+            ),
+            vk.VkPipelineShaderStageCreateInfo(
+                stage=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_FRAGMENT_BIT,
+                module=frag_module,
+                pName=b"main",
+            ),
         )
 
-        bindings = (vk.VkVertexInputBindingDescription * 1)(binding)
-
-        attribute_pos = vk.VkVertexInputAttributeDescription(
-            location=0, binding=0, format=vk.VkFormat.VK_FORMAT_R32G32B32_SFLOAT, offset=0
+        (self._pipeline_layout, self._pipeline) = create_graphics_pipeline(
+            self._device,
+            stages=stages,
+            bindings=MESH_VERTEX_BINDINGS,
+            attributes=MESH_VERTEX_ATTRIBUTES,
+            descriptor_set_layouts=(self._descriptor_set_layout,),
+            color_formats=(self._swapchain.swapchain_format,),
+            depth_format=self._depth_format,
         )
 
-        attribute_col = vk.VkVertexInputAttributeDescription(
-            location=1, binding=0, format=vk.VkFormat.VK_FORMAT_R32G32B32_SFLOAT, offset=12
-        )
+        # the shader modules are only needed while the pipeline is created
+        self._device.device.vkDestroyShaderModule(vert_module, None)
+        self._device.device.vkDestroyShaderModule(frag_module, None)
 
-        attribute_uv = vk.VkVertexInputAttributeDescription(
-            location=2, binding=0, format=vk.VkFormat.VK_FORMAT_R32G32_SFLOAT, offset=24
-        )
-
-        attributes = (vk.VkVertexInputAttributeDescription * 3)(
-            attribute_pos, attribute_col, attribute_uv
-        )
-
-        vertex_input = vk.VkPipelineVertexInputStateCreateInfo(
-            vertexBindingDescriptionCount=len(bindings),
-            pVertexBindingDescriptions=bindings,
-            vertexAttributeDescriptionCount=len(attributes),
-            pVertexAttributeDescriptions=attributes,
-        )
-        # define the metadata of the pipeline,
-        # for example the primitive to use to render the vertices
-        input_assembly = vk.VkPipelineInputAssemblyStateCreateInfo(
-            topology=vk.VkPrimitiveTopology.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
-        )
         # define the viewport, which represents the area of the framebuffer to render to
         # height is flipped to account for opengl convention
         self._viewport = vk.VkViewport(
@@ -584,118 +412,6 @@ class TrianglePass(RenderStage):
             offset=vk.VkOffset2D(x=0, y=0),
             extent=self._swapchain.swapchain_extent,
         )
-
-        # define the dynamic states for the pipeline
-        # allowing the user to change these configurations at runtime
-        # without recreating the pipeline
-        dynamic_states = (c_int32 * 2)(
-            vk.VkDynamicState.VK_DYNAMIC_STATE_VIEWPORT, vk.VkDynamicState.VK_DYNAMIC_STATE_SCISSOR
-        )
-        dynamic_state = vk.VkPipelineDynamicStateCreateInfo(
-            dynamicStateCount=len(dynamic_states), pDynamicStates=dynamic_states
-        )
-
-        # create the viewport state (simple here cause of dynamic states)
-        viewport_state = vk.VkPipelineViewportStateCreateInfo(viewportCount=1, scissorCount=1)
-
-        # define the rasterizer, which converts the vertices into fragments
-        rasterizer = vk.VkPipelineRasterizationStateCreateInfo(
-            # define how the fragments are generated from the vertices
-            polygonMode=vk.VkPolygonMode.VK_POLYGON_MODE_FILL,
-            # clamp the depth values instead of discarding fragments outside the near/far planes
-            depthClampEnable=vk.VK_FALSE,
-            rasterizerDiscardEnable=vk.VK_FALSE,
-            cullMode=vk.VkCullModeFlagBits.VK_CULL_MODE_BACK_BIT,
-            frontFace=vk.VkFrontFace.VK_FRONT_FACE_COUNTER_CLOCKWISE,
-            depthBiasEnable=vk.VK_FALSE,
-            lineWidth=1.0,
-        )
-
-        depth_stencil = vk.VkPipelineDepthStencilStateCreateInfo(
-            depthTestEnable=vk.VK_TRUE,
-            depthWriteEnable=vk.VK_TRUE,
-            depthCompareOp=vk.VkCompareOp.VK_COMPARE_OP_LESS,
-            depthBoundsTestEnable=vk.VK_FALSE,
-            stencilTestEnable=vk.VK_FALSE,
-        )
-
-        # configure the pipeline to enable hardware multisampling,
-        # which can help reduce aliasing artifacts
-        multisample = vk.VkPipelineMultisampleStateCreateInfo(
-            rasterizationSamples=vk.VkSampleCountFlagBits.VK_SAMPLE_COUNT_1_BIT
-        )
-
-        # define how colors should be blended together when rendering to the framebuffer
-        color_blend_attachment = vk.VkPipelineColorBlendAttachmentState(
-            blendEnable=0,
-            colorWriteMask=vk.VkColorComponentFlagBits.VK_COLOR_COMPONENT_R_BIT
-            | vk.VkColorComponentFlagBits.VK_COLOR_COMPONENT_G_BIT
-            | vk.VkColorComponentFlagBits.VK_COLOR_COMPONENT_B_BIT
-            | vk.VkColorComponentFlagBits.VK_COLOR_COMPONENT_A_BIT,
-        )
-        color_blend = vk.VkPipelineColorBlendStateCreateInfo(
-            attachmentCount=1,
-            pAttachments=pointer(color_blend_attachment),
-        )
-
-        # create the pipeline layout,
-        # which defines the interface between the shader stages and the application
-        # (uniforms)
-        pipeline_layout_info = vk.VkPipelineLayoutCreateInfo(
-            setLayoutCount=1,
-            pSetLayouts=pointer(self._descriptor_set_layout),
-            pushConstantRangeCount=0,
-        )
-
-        pipeline_layout = vk.VkPipelineLayout()
-        check(
-            self._device.device.vkCreatePipelineLayout(
-                pipeline_layout_info,
-                None,
-                byref(pipeline_layout),
-            ),
-            "vkCreatePipelineLayout",
-        )
-        self._pipeline_layout = pipeline_layout
-
-        color_formats = (c_int32 * 1)(self._swapchain.swapchain_format)
-        # create the metadata for the pipeline for dynamic rendering
-        pipeline_rendering_info = vk.VkPipelineRenderingCreateInfo(
-            colorAttachmentCount=len(color_formats),
-            pColorAttachmentFormats=color_formats,
-            depthAttachmentFormat=self._depth_format,
-        )
-
-        # create the pipeline with all the provided info
-        pipeline_info = vk.VkGraphicsPipelineCreateInfo(
-            stageCount=2,
-            pStages=stages,
-            pVertexInputState=pointer(vertex_input),
-            pInputAssemblyState=pointer(input_assembly),
-            pViewportState=pointer(viewport_state),
-            pRasterizationState=pointer(rasterizer),
-            pMultisampleState=pointer(multisample),
-            pDepthStencilState=pointer(depth_stencil),
-            pColorBlendState=pointer(color_blend),
-            pDynamicState=pointer(dynamic_state),
-            layout=pipeline_layout,
-            renderPass=vk.VkRenderPass(0),  # nullptr
-            subpass=0,
-            pNext=cast(
-                pointer(pipeline_rendering_info), c_void_p
-            ),  # link the dynamic rendering info to the pipeline
-        )
-        pipeline = vk.VkPipeline()
-        check(
-            self._device.device.vkCreateGraphicsPipelines(
-                vk.VkPipelineCache(0), 1, byref(pipeline_info), None, byref(pipeline)
-            ),
-            "vkCreateGraphicsPipelines",
-        )
-        self._pipeline = pipeline
-
-        self._device.device.vkDestroyShaderModule(vert_module, None)
-        self._device.device.vkDestroyShaderModule(frag_module, None)
 
     def _create_uniform_buffers(self) -> None:
         sample_ubo = UniformBufferObject(
@@ -802,8 +518,8 @@ class TrianglePass(RenderStage):
             )
 
             image_info = vk.VkDescriptorImageInfo(
-                sampler=self._texture_sampler,
-                imageView=self._texture_image_view,
+                sampler=self._gpu_texture.sampler,
+                imageView=self._gpu_texture.image_view,
                 imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             )
 

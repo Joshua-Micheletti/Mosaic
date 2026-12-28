@@ -2,7 +2,6 @@
 
 import ctypes
 from ctypes import Array, byref, c_void_p
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import vulkan_py as vk
@@ -14,29 +13,7 @@ from mosaic.engine.utils.vulkan.transition_image_layout import (
 )
 
 if TYPE_CHECKING:
-    import glm
-
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
-
-
-@dataclass(eq=False)
-class Vertex:
-    """Vertex dataclass."""
-
-    pos: glm.vec3
-    color: glm.vec3
-    uv: glm.vec2
-
-    def _key(self) -> tuple[float, ...]:
-        return tuple(
-            float(component) for vector in (self.pos, self.color, self.uv) for component in vector
-        )
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, Vertex) and self._key() == other._key()
-
-    def __hash__(self) -> int:
-        return hash(self._key())
 
 
 def find_memory_type(

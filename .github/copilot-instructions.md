@@ -6,6 +6,8 @@ Mosaic is a Python 3.14+ Vulkan raster-rendering engine that uses GLFW for the n
 
 The application currently renders a textured, indexed Viking-room model through a Vulkan graphics pipeline. It uses Vulkan 1.3 features, including dynamic rendering and synchronization 2, rather than traditional Vulkan render passes and framebuffers.
 
+The engine is meant to eventually support rendering backends beyond Vulkan: asset classes under `engine/renderer/assets/` are API-agnostic (CPU-side data only, no Vulkan types), and backend-specific GPU wrappers live in `engine/renderer/vulkan_renderer/`, mirroring the `RenderDriver`/`VulkanRenderer` split.
+
 ## Setup and validation commands
 
 Install dependencies for the project and dev tooling:
@@ -47,7 +49,7 @@ The runtime ownership chain is:
 - `Application` owns `Engine` and closes it after `run()` returns.
 - `Engine` owns `Platform` and the abstract `Renderer`.
 - `Renderer` delegates `run()`, `resize()`, and `close()` to a `RenderDriver`.
-- `VulkanRenderer` is the current render driver. It owns the command pool and an ordered list of `RenderStage` objects.
+- `VulkanRenderer` is the current render driver. It owns the command pool and an ordered list of `RenderStage` objects (currently a single `ScenePass`).
 - `Platform` initializes GLFW, owns `GLFWWindow`, and owns `VulkanBackend`.
 - `VulkanBackend` owns the surface, physical/logical device, swapchain, and frame synchronization resources.
 
@@ -61,9 +63,12 @@ The Vulkan implementation is split across:
 - `engine/platform/backend/vulkan/vulkan_backend.py`: presentation loop, swapchain acquisition/presentation, and swapchain recreation.
 - `engine/renderer/vulkan_renderer/vulkan_command_pool.py`: command pool and per-swapchain-image primary command buffers.
 - `engine/renderer/vulkan_renderer/vulkan_render_stage.py`: lifecycle contract for a recorded rendering stage.
-- `engine/renderer/vulkan_renderer/triangle_pass.py`: depth resources, descriptors, the graphics pipeline, texture/model loading, uniform updates, and draw recording.
+- `engine/renderer/assets/`: API-agnostic asset data — `Vertex`/`Mesh` (`mesh.py`), OBJ parsing with vertex dedup (`model.py`), image loading (`texture.py`). Pure CPU-side data, no Vulkan types or GPU handles.
+- `engine/renderer/vulkan_renderer/vulkan_mesh.py` and `vulkan_texture.py`: upload those API-agnostic assets to the GPU and own the resulting Vulkan buffers/images/samplers. `vulkan_mesh.py` also exports `MESH_VERTEX_BINDINGS`/`MESH_VERTEX_ATTRIBUTES` — the vertex input descriptions matching the mesh packing; pass them to the pipeline builder so pipeline and packing stay in sync.
+- `engine/renderer/vulkan_renderer/ubo.py`: the shared `UniformBufferObject`.
+- `engine/renderer/vulkan_renderer/scene_pass.py`: depth resources, descriptors, pipeline creation via the builder, uniform updates, and draw recording for the demo scene.
 
-The low-level Vulkan resource helpers live under `engine/utils/vulkan/`. `memory.py`, `texture.py`, `shader.py`, `transition_image_layout.py`, and `debug.py` contain shared buffer, image, shader, synchronization, and result-checking operations.
+The low-level Vulkan resource helpers live under `engine/utils/vulkan/`. `memory.py`, `texture.py`, `shader.py`, `transition_image_layout.py`, and `debug.py` contain shared buffer, image, shader, synchronization, and result-checking operations. `graphics_pipeline.py` contains the generalized graphics pipeline builder (`create_graphics_pipeline`) shared by render passes: its parameters default to the engine's standard opaque, depth-tested, back-face-culled triangle pipeline, and each pass overrides what its content needs.
 
 ## Key conventions and repository-specific patterns
 
@@ -74,7 +79,8 @@ The low-level Vulkan resource helpers live under `engine/utils/vulkan/`. `memory
 - Low-level Vulkan calls use `ctypes` structures and `vulkan_py as vk`. Check Vulkan return values with `mosaic.engine.utils.vulkan.debug.check(...)` unless a function intentionally handles a specific result such as swapchain out-of-date/suboptimal.
 - Use synchronization 2 (`vkCmdPipelineBarrier2`) and dynamic rendering (`vkCmdBeginRendering`/`vkCmdEndRendering`) for the existing rendering path. Do not assume render-pass/framebuffer abstractions exist.
 - Resize handling must handle zero-sized framebuffers. `GLFWWindow.wait_for_framebuffer()` blocks through `glfw.wait_events()` until the framebuffer is usable.
-- The current pass loads its model and texture from `important_directories` in `engine/utils/path_utils.py`, which maps to package assets and shaders. Keep model data, texture data, and shaders in `src/mosaic/assets/` and `src/mosaic/shaders/`.
+- Assets are API-agnostic: `engine/renderer/assets/` holds pure CPU-side data with no Vulkan types or GPU handles; backend-specific GPU objects live in backend packages. A future backend adds its own wrappers and reuses the same assets.
+- `ScenePass` takes its model/texture paths as constructor parameters, defaulting to the Viking-room files resolved from `important_directories` in `engine/utils/path_utils.py`, which maps to package assets and shaders. Keep model data, texture data, and shaders in `src/mosaic/assets/` and `src/mosaic/shaders/`.
 - Use the existing shader module loader and utility functions for GPU resources instead of creating unrelated wrappers.
 - Command-line configuration is parsed once in `main()` and accessed with `config.get_config()`. The `--performance-metrics` flag enables the `measure` decorator in `Renderer.run()`.
 
