@@ -22,6 +22,7 @@ from mosaic.engine.renderer.vulkan_renderer.vulkan_render_stage import RenderSta
 from mosaic.engine.renderer.vulkan_renderer.vulkan_texture import VulkanTexture
 from mosaic.engine.utils.path_utils import important_directories
 from mosaic.engine.utils.vulkan.debug import check
+from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
 from mosaic.engine.utils.vulkan.graphics_pipeline import create_graphics_pipeline
 from mosaic.engine.utils.vulkan.memory import create_buffer
 from mosaic.engine.utils.vulkan.shader import load_shader_module
@@ -46,6 +47,7 @@ class ScenePass(RenderStage):
 
     _pipeline_layout: vk.VkPipelineLayout
     _pipeline: vk.VkPipeline
+    _gpu_objects: GpuObjects
     _viewport: vk.VkViewport
     _scissor: vk.VkRect2D
     _command_pool: vk.VkCommandPool
@@ -77,6 +79,11 @@ class ScenePass(RenderStage):
         self._device = device
         self._swapchain = swapchain
         self._command_pool = command_pool
+
+        # every GPU handle this pass allocates is registered here, so close()
+        # can destroy them all in reverse registration order (the safe,
+        # creation-inverse order) without a hand-written list
+        self._gpu_objects = GpuObjects(device.device)
 
         # load the CPU-side asset data, then upload it to the GPU
         self._model = Model.from_file(model_path)
@@ -296,19 +303,15 @@ class ScenePass(RenderStage):
     @override
     def close(self) -> None:
         """Release resources owned by this pass."""
+        # child objects own their own GPU handles and release them first, so
+        # nothing they own outlives the pipeline that draws them
         self._gpu_mesh.close()
         self._gpu_texture.close()
         self._texture.close()
-        self._device.device.vkDestroyImageView(self._depth_image_view, None)
-        self._device.device.vkDestroyImage(self._depth_image, None)
-        self._device.device.vkFreeMemory(self._depth_image_memory, None)
-        for i in range(len(self._uniform_buffers_memory)):
-            self._device.device.vkDestroyBuffer(self._uniform_buffers[i], None)
-            self._device.device.vkFreeMemory(self._uniform_buffers_memory[i], None)
-        self._device.device.vkDestroyPipeline(self._pipeline, None)
-        self._device.device.vkDestroyPipelineLayout(self._pipeline_layout, None)
-        self._device.device.vkDestroyDescriptorPool(self._descriptor_pool, None)
-        self._device.device.vkDestroyDescriptorSetLayout(self._descriptor_set_layout, None)
+
+        # everything this pass allocated directly is destroyed in reverse
+        # registration order by the bag
+        self._gpu_objects.close()
 
     def _create_depth_resources(self) -> None:
         # depth attachment matching the swapchain size, stored device-local
@@ -332,6 +335,11 @@ class ScenePass(RenderStage):
             vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             self._depth_format,
             vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_DEPTH_BIT,
+        )
+        # the bag destroys the view first, then the image, then frees the
+        # memory behind it — the order Vulkan requires for the unit
+        self._gpu_objects.add_image(
+            self._depth_image, self._depth_image_memory, view=self._depth_image_view
         )
 
     def _create_descriptor_set_layout(self) -> None:
@@ -370,6 +378,10 @@ class ScenePass(RenderStage):
             "vkCreateDescriptorSetLayout",
         )
         self._descriptor_set_layout = descriptor_set_layout
+        self._gpu_objects.add(
+            descriptor_set_layout,
+            lambda handle: self._device.device.vkDestroyDescriptorSetLayout(handle, None),
+        )
 
     def _create_graphics_pipeline(self) -> None:
         # load the shaders (paths are package-relative, so the engine can be
@@ -399,6 +411,17 @@ class ScenePass(RenderStage):
             descriptor_set_layouts=(self._descriptor_set_layout,),
             color_formats=(self._swapchain.swapchain_format,),
             depth_format=self._depth_format,
+        )
+
+        # register the layout before the pipeline so the bag destroys the
+        # pipeline first (the layout must outlive the pipeline that uses it)
+        self._gpu_objects.add(
+            self._pipeline_layout,
+            lambda handle: self._device.device.vkDestroyPipelineLayout(handle, None),
+        )
+        self._gpu_objects.add(
+            self._pipeline,
+            lambda handle: self._device.device.vkDestroyPipeline(handle, None),
         )
 
         # the shader modules are only needed while the pipeline is created
@@ -464,6 +487,18 @@ class ScenePass(RenderStage):
             self._uniform_buffers_memory.append(buffer_memory)
             self._uniform_buffers_mapped.append(mapped)
 
+            # register the UBO with the bag; the memory entry unmaps before
+            # freeing, since mapped memory must not be freed while mapped
+            self._gpu_objects.add(
+                buffer, lambda handle: self._device.device.vkDestroyBuffer(handle, None)
+            )
+            self._gpu_objects.add(buffer_memory, self._unmap_and_free_memory)
+
+    def _unmap_and_free_memory(self, memory: vk.VkDeviceMemory) -> None:
+        """Unmap mapped memory, then release it (the order Vulkan requires)."""
+        self._device.device.vkUnmapMemory(memory)
+        self._device.device.vkFreeMemory(memory, None)
+
     def _create_descriptor_pool(self) -> None:
         uniform_buffer_pool_size = vk.VkDescriptorPoolSize(
             type=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -496,6 +531,10 @@ class ScenePass(RenderStage):
                 byref(self._descriptor_pool),
             ),
             "vkCreateDescriptorPool",
+        )
+        self._gpu_objects.add(
+            self._descriptor_pool,
+            lambda handle: self._device.device.vkDestroyDescriptorPool(handle, None),
         )
 
     def _create_descriptor_sets(self) -> None:

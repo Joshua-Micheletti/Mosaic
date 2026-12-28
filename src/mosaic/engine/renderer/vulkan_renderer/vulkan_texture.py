@@ -9,6 +9,7 @@ import vulkan_py as vk
 
 from mosaic.engine.utils.lifecycle.closable import Closable
 from mosaic.engine.utils.vulkan.debug import check
+from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
 from mosaic.engine.utils.vulkan.texture import (
     ImageData,
     calculate_mip_levels,
@@ -24,6 +25,7 @@ class VulkanTexture(Closable):
     """Uploads a CPU-side Texture to the GPU; owns image, view, memory, sampler."""
 
     _device: VulkanDevice
+    _gpu_objects: GpuObjects
     _texture_image: vk.VkImage
     _texture_image_memory: vk.VkDeviceMemory
     _texture_image_view: vk.VkImageView
@@ -37,6 +39,10 @@ class VulkanTexture(Closable):
         texture: Texture,
     ) -> None:
         self._device = device
+
+        # every GPU handle this class creates is registered here, so close()
+        # can destroy them all in the safe order without a hand-written list
+        self._gpu_objects = GpuObjects(device.device)
 
         image_bytes = texture.image.tobytes()
         image_size: int = len(image_bytes)
@@ -57,6 +63,13 @@ class VulkanTexture(Closable):
                 image=ImageData(image_bytes, image_size, image_width, image_height),
                 mip_levels=self._mip_levels,
             )
+        )
+        # the bag destroys the view first, then the image, then frees the
+        # memory behind it — the order Vulkan requires for the unit
+        self._gpu_objects.add_image(
+            self._texture_image,
+            self._texture_image_memory,
+            view=self._texture_image_view,
         )
 
         self._create_sampler()
@@ -87,6 +100,9 @@ class VulkanTexture(Closable):
             "vkCreateSampler",
         )
         self._texture_sampler = sampler
+        self._gpu_objects.add(
+            sampler, lambda handle: self._device.device.vkDestroySampler(handle, None)
+        )
 
     @property
     def image_view(self) -> vk.VkImageView:
@@ -101,7 +117,4 @@ class VulkanTexture(Closable):
     @override
     def close(self) -> None:
         """Release the GPU resources owned by this texture."""
-        self._device.device.vkDestroyImageView(self._texture_image_view, None)
-        self._device.device.vkDestroyImage(self._texture_image, None)
-        self._device.device.vkFreeMemory(self._texture_image_memory, None)
-        self._device.device.vkDestroySampler(self._texture_sampler, None)
+        self._gpu_objects.close()

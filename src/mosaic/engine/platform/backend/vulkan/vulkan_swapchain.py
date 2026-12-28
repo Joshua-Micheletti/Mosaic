@@ -9,6 +9,7 @@ import vulkan_py as vk
 from mosaic.engine.utils.config import get_config
 from mosaic.engine.utils.lifecycle.closable import Closable
 from mosaic.engine.utils.vulkan.debug import check
+from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
 from mosaic.engine.utils.vulkan.texture import create_image_view
 
 if TYPE_CHECKING:
@@ -33,6 +34,7 @@ class VulkanSwapchain(Closable):
     _swapchain_images: list[Any]
     _swapchain_image_views: list[vk.VkImageView]
     _device: VulkanDevice
+    _gpu_objects: GpuObjects
 
     @property
     def swapchain(self) -> vk.VkSwapchainKHR:
@@ -58,16 +60,17 @@ class VulkanSwapchain(Closable):
         self, width: int, height: int, device: VulkanDevice, surface: VulkanSurface
     ) -> None:
         self._device = device
+        # the bag unwinds in reverse registration order: the image views were
+        # registered after the swapchain, so close() destroys the views first
+        # (they point at swapchain images) and the swapchain last
+        self._gpu_objects = GpuObjects(device.device)
         self._create_swapchain(width, height, device, surface)
         self._create_image_views(device)
 
     @override
     def close(self) -> None:
         """Close the swapchain."""
-        for view in self._swapchain_image_views:
-            self._device.device.vkDestroyImageView(view, None)
-
-        self._device.device.vkDestroySwapchainKHR(self._swapchain, None)
+        self._gpu_objects.close()
 
     def _create_swapchain(
         self, width: int, height: int, device: VulkanDevice, surface: VulkanSurface
@@ -196,6 +199,9 @@ class VulkanSwapchain(Closable):
             chosen_format.format,
             extent,
         )
+        self._gpu_objects.add(
+            swapchain, lambda handle: device.device.vkDestroySwapchainKHR(handle, None)
+        )
 
         # extract the swapchain images from the swapchain object.
         img_count = c_uint32(0)
@@ -217,3 +223,8 @@ class VulkanSwapchain(Closable):
             image_view = create_image_view(device.device, img, self._swapchain_format)
 
             self._swapchain_image_views.append(image_view)
+            # registered after the swapchain, so the bag destroys each view
+            # before tearing the swapchain down
+            self._gpu_objects.add(
+                image_view, lambda handle: device.device.vkDestroyImageView(handle, None)
+            )

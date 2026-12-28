@@ -7,6 +7,7 @@ import vulkan_py as vk
 
 from mosaic.engine.utils.lifecycle.closable import Closable
 from mosaic.engine.utils.vulkan.debug import check
+from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
 
 if TYPE_CHECKING:
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
@@ -17,6 +18,7 @@ class VulkanFrameSync(Closable):
     """Manage semaphores and fences used by the backend frame loop."""
 
     _device: VulkanDevice
+    _gpu_objects: GpuObjects
     _image_available_semaphores: list[vk.VkSemaphore]
     _in_flight_fences: list[vk.VkFence]
     _render_finished_semaphores: list[vk.VkSemaphore]
@@ -43,6 +45,9 @@ class VulkanFrameSync(Closable):
         self, device: VulkanDevice, swapchain: VulkanSwapchain, max_frames_in_flight: int = 2
     ) -> None:
         self._device = device
+        # every semaphore/fence is registered here, so close() destroys them
+        # all without a hand-written list (they have no dependencies)
+        self._gpu_objects = GpuObjects(device.device)
         self._MAX_FRAMES_IN_FLIGHT = max_frames_in_flight
         self._create_sync_objects(swapchain)
 
@@ -53,12 +58,7 @@ class VulkanFrameSync(Closable):
     @override
     def close(self) -> None:
         """Destroy synchronization resources."""
-        for semaphore in self._image_available_semaphores:
-            self._device.device.vkDestroySemaphore(semaphore, None)
-        for semaphore in self._render_finished_semaphores:
-            self._device.device.vkDestroySemaphore(semaphore, None)
-        for fence in self._in_flight_fences:
-            self._device.device.vkDestroyFence(fence, None)
+        self._gpu_objects.close()
 
     def _create_sync_objects(self, swapchain: VulkanSwapchain) -> None:
         # per in-flight frame:
@@ -86,6 +86,13 @@ class VulkanFrameSync(Closable):
             )
             self._image_available_semaphores.append(image_available)
             self._in_flight_fences.append(fence)
+            self._gpu_objects.add(
+                image_available,
+                lambda handle: self._device.device.vkDestroySemaphore(handle, None),
+            )
+            self._gpu_objects.add(
+                fence, lambda handle: self._device.device.vkDestroyFence(handle, None)
+            )
 
         # per swapchain image: signaled when rendering into that image is
         # finished, waited on by the presentation engine before showing it
@@ -97,5 +104,9 @@ class VulkanFrameSync(Closable):
                 "vkCreateSemaphore",
             )
             self._render_finished_semaphores.append(semaphore)
+            self._gpu_objects.add(
+                semaphore,
+                lambda handle: self._device.device.vkDestroySemaphore(handle, None),
+            )
 
         self._current_frame = 0

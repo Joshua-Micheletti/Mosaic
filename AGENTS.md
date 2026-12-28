@@ -78,7 +78,7 @@ src/mosaic/
       media/image/               image loading (Pillow)
       telemetry/                 performance measurement
       vulkan/                    check(), memory, shader, texture, pipeline,
-                                 layout helpers
+                                 layout helpers, GpuObjects handle bag
 ```
 
 Startup/shutdown ownership: `Application → Engine → Platform → Window/Backend`.
@@ -98,7 +98,11 @@ Preserve this when touching startup or teardown.
 - Wrap Vulkan calls with `check(...)` from the vulkan utils; follow the
   existing ctypes/vk.* struct pattern in the backend layer.
 - Ownership/lifecycle: every allocating object implements `close()`; parents
-  destroy children in reverse creation order.
+  destroy children in reverse creation order. Vulkan handles are owned via
+  the `GpuObjects` bag (`utils/vulkan/gpu_objects.py`): register each handle
+  where it is created; `close()` destroys in reverse registration order and
+  is idempotent. Use `add_buffer`/`add_image` for buffer+memory and
+  view+image+memory units.
 - Decorate every overridden method with `@override` (from `typing`, already
   used in the codebase, e.g. `scene_pass.py`). When adding a new method
   that overrides a base-class method, add the decorator in the same change.
@@ -153,5 +157,6 @@ and Vulkan GPU wrappers in `vulkan_renderer/`. Next up, in order:
 
 1. Collapse the 5-layer abstraction stack (Application/Engine/Renderer/
    RenderDriver/VulkanRenderer) — several layers add no value yet.
-2. Then: RAII-style GPU resource handles, logging instead of `print()`,
-   pipeline cache, test scaffolding.
+2. Then: logging instead of `print()`, pipeline cache, test scaffolding.
+   (RAII-style GPU handles are done — see `GpuObjects` in
+   `utils/vulkan/gpu_objects.py`.)

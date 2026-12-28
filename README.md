@@ -11,6 +11,7 @@ with dynamic rendering and per-frame uniform updates.
 - Mipmapped anisotropic textures, depth buffer, per-swapchain-image
   command buffers and uniform buffers
 - Resize-aware swapchain (projection follows the live window aspect)
+- Toggleable vsync (`--no-vsync` presents frames with immediate mode)
 - GLFW windowing
 
 ## Requirements
@@ -34,6 +35,18 @@ If you change anything under `src/mosaic/shaders/`:
 ```bash
 uv run compile-shaders
 ```
+
+## Documentation
+
+The API reference is generated from docstrings with [pdoc](https://pdoc.dev)
+into `docs/` (gitignored):
+
+```bash
+uv run pdoc --output-dir docs mosaic
+```
+
+Then open `docs/index.html` in a browser, or run `uv run pdoc mosaic` for a
+live-reloading server.
 
 ## Project layout
 

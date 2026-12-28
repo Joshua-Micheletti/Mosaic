@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, override
 import vulkan_py as vk
 
 from mosaic.engine.utils.lifecycle.closable import Closable
+from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
 from mosaic.engine.utils.vulkan.memory import create_and_fill_gpu_buffer
 
 if TYPE_CHECKING:
@@ -44,6 +45,7 @@ class VulkanMesh(Closable):
     """Uploads a CPU-side Mesh to the GPU and owns its Vulkan buffers."""
 
     _device: VulkanDevice
+    _gpu_objects: GpuObjects
     _vertex_buffer: vk.VkBuffer
     _vertex_buffer_memory: vk.VkDeviceMemory
     _index_buffer: vk.VkBuffer
@@ -58,6 +60,10 @@ class VulkanMesh(Closable):
     ) -> None:
         self._device = device
         self._index_count = len(mesh.indices)
+
+        # every GPU handle this class creates is registered here, so close()
+        # can destroy them all in the safe order without a hand-written list
+        self._gpu_objects = GpuObjects(device.device)
 
         # pack the vertices in a byte configuration that is useful by the GPU:
         # 8 floats per vertex (position, color, uv), matching the vertex input
@@ -74,6 +80,8 @@ class VulkanMesh(Closable):
             vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
             command_pool,
         )
+        # the bag destroys the buffer before freeing the memory behind it
+        self._gpu_objects.add_buffer(self._vertex_buffer, self._vertex_buffer_memory)
 
         # create the index buffer that is optimized for the GPU and invisible by the CPU
         (self._index_buffer, self._index_buffer_memory) = create_and_fill_gpu_buffer(
@@ -82,6 +90,7 @@ class VulkanMesh(Closable):
             vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
             command_pool,
         )
+        self._gpu_objects.add_buffer(self._index_buffer, self._index_buffer_memory)
 
     @property
     def vertex_buffer(self) -> vk.VkBuffer:
@@ -100,8 +109,5 @@ class VulkanMesh(Closable):
 
     @override
     def close(self) -> None:
-        """Release the GPU buffers owned by this mesh."""
-        self._device.device.vkDestroyBuffer(self._vertex_buffer, None)
-        self._device.device.vkFreeMemory(self._vertex_buffer_memory, None)
-        self._device.device.vkDestroyBuffer(self._index_buffer, None)
-        self._device.device.vkFreeMemory(self._index_buffer_memory, None)
+        """Release the GPU resources owned by this mesh."""
+        self._gpu_objects.close()
