@@ -1,0 +1,105 @@
+# AGENTS.md — Mosaic Engine
+
+Instructions for AI coding agents (and humans) working on this repository.
+Follow the current user request first; this file supplies the context.
+
+## What this project is
+
+Mosaic is a general-purpose rendering/game engine in Python, built on
+`vulkan-py` with a GLFW window. It started from the Vulkan tutorials and is
+now evolving toward game development. Dynamic rendering + synchronization2
+(Vulkan 1.3), Slang shaders compiled to SPIR-V, src-layout package under
+`src/mosaic`, dependencies managed with `uv`.
+
+## Commands
+
+```powershell
+uv sync --group dev          # install deps + dev tooling
+uv run mosaic                # run the engine (entry point)
+uv run python -m mosaic.main # same thing
+uv run ruff check src        # lint (required before finishing any change)
+uv run ty check src          # type check
+uv run compile-shaders       # recompile Slang shaders to SPIR-V
+```
+
+There is no test suite yet. Validation = ruff + ty + launching the engine.
+When adding tests, use pytest (add it to the `dev` dependency group).
+
+## Architecture (current tree)
+
+```
+src/mosaic/
+  main.py                        entry point: creates Application, runs it
+  assets/                        models (.obj) and textures (.png/.jpg)
+  shaders/                       Slang sources + compile.py (compiles to .spv)
+  engine/
+    core/                        Application (lifecycle/teardown), Engine (main loop)
+    platform/
+      platform.py                façade: GLFW init, window, Vulkan backend; owns close()
+      window/                    Window abstraction + glfw_window (CLIENT_API = NO_API)
+      backend/vulkan/            low-level Vulkan: surface, device, swapchain,
+                                 command pool, frame sync, VulkanBackend
+    renderer/
+      renderer.py                Renderer (wraps driver, attaches @measure)
+      render_driver.py           RenderDriver abstraction
+      vulkan_renderer/           VulkanRenderer + per-pass classes
+        triangle_pass.py         ~830-line monolith: assets, depth, pipeline,
+                                 draw recording for the demo scene
+    utils/
+      config.py                  global mutable CONFIG (known wart)
+      path_utils.py              PACKAGE_ROOT / important_directories
+      lifecycle/                 Closable, Resizable, Runnable protocols
+      media/image/               image loading (Pillow)
+      telemetry/                 performance measurement
+      vulkan/                    check(), memory, shader, texture, layout helpers
+```
+
+Startup/shutdown ownership: `Application → Engine → Platform → Window/Backend`.
+Preserve this when touching startup or teardown.
+
+## Conventions
+
+- Package-qualified imports (`from mosaic.engine...`), never relative.
+- Keep raw Vulkan/GLFW calls confined to `platform/` and `backend/vulkan/`;
+  higher layers use the wrappers.
+- Wrap Vulkan calls with `check(...)` from the vulkan utils; follow the
+  existing ctypes/vk.* struct pattern in the backend layer.
+- Ownership/lifecycle: every allocating object implements `close()`; parents
+  destroy children in reverse creation order.
+- Python 3.14 target (`requires-python >= 3.14`), line length 100,
+  ruff `select = ALL` with a curated ignore list. Don't silence new rules
+  casually — fix or justify.
+- Shaders are Slang (`.slang`) compiled to `.spv` by `compile-shaders`.
+  Never hand-edit `.spv` files. Shader paths must be resolved via
+  `PACKAGE_ROOT`/`important_directories`, never CWD-relative strings.
+- The codebase is heavily commented; keep that style. Comments explain *why*
+  at the Vulkan-spec level where the API is subtle.
+
+## Working style for agents
+
+1. **Small, scoped tasks.** One concern per change. Read the relevant files
+   before editing; prefer minimal edits over rewrites.
+2. **Verify before done.** After each change: `uv run ruff check src`,
+   `uv run ty check src`, and launch the engine if the change touches runtime
+   behavior. Never claim a graphics change works without running it.
+3. **Shaders:** if `.slang` changes, run `uv run compile-shaders` before
+   testing the engine.
+4. **No unreviewed drive-by refactors.** If you notice unrelated issues while
+   working, add them to `REVIEW.md` instead of fixing them in the same change.
+5. **REVIEW.md is the backlog.** Update it when items are fixed. Do not start
+   major refactors it warns against without the user's go-ahead.
+
+## Current priorities (from REVIEW.md, 2026-12-28)
+
+1. Quick fixes: dead animation (`elapsed_seconds = 0` in `triangle_pass.py`
+   `update()`), hardcoded `1280/720` aspect ratio, CWD-relative shader paths,
+   startup leak in `Platform.__init__`, misleading `frame_index`, stale
+   pyproject isort config (`known-first-party = ["myproject"]`).
+2. Split `triangle_pass.py` into reusable `Mesh`/`Model`/`Texture` asset
+   classes and a pipeline-builder helper.
+3. Collapse the 5-layer abstraction stack (Application/Engine/Renderer/
+   RenderDriver/VulkanRenderer) — several layers add no value yet.
+4. Then: RAII-style GPU resource handles, logging instead of `print()`,
+   pipeline cache, test scaffolding.
+
+Do these in order; the refactor steps get harder as the monolith grows.

@@ -2,7 +2,9 @@
 
 ## Project overview
 
-Mosaic is a Python Vulkan-based raster and path-tracing rendering engine. The project uses a src-layout package (`src/mosaic`) and is built with `uv`.
+Mosaic is a Python 3.14+ Vulkan raster-rendering engine that uses GLFW for the native window and `vulkan-py` for Vulkan bindings. It uses a `src` layout and `uv` for dependency and script management.
+
+The application currently renders a textured, indexed Viking-room model through a Vulkan graphics pipeline. It uses Vulkan 1.3 features, including dynamic rendering and synchronization 2, rather than traditional Vulkan render passes and framebuffers.
 
 ## Setup and validation commands
 
@@ -20,6 +22,14 @@ uv run mosaic
 uv run python -m mosaic.main
 ```
 
+Compile the Slang shaders:
+
+```bash
+uv run compile-shaders
+```
+
+`slangc` must be available on `PATH`. The compiler script reads `src/mosaic/shaders/*.slang` and writes matching `.spv` files in the same directory.
+
 Validated commands currently configured for this repo:
 
 ```bash
@@ -31,33 +41,47 @@ There are no automated test files or pytest configuration checked in at the mome
 
 ## High-level architecture
 
-The design is layered around the engine lifecycle and the platform/Vulkan backend:
+The runtime ownership chain is:
 
-- `src/mosaic/main.py` is the entry point and simply creates an `Application` and runs it.
-- `src/mosaic/engine/core/application.py` owns the top-level application lifecycle and ensures the engine is closed during teardown.
-- `src/mosaic/engine/core/engine.py` is the main runtime loop. It keeps the window alive until the user closes it, polls GLFW events, and asks the backend to render a frame.
-- `src/mosaic/engine/platform/platform.py` is the platform façade: it initializes GLFW and creates the window and Vulkan backend.
-- `src/mosaic/engine/platform/window.py` wraps the GLFW window and sets `glfw.CLIENT_API` to `glfw.NO_API`, which is important because this project relies on Vulkan instead of an OpenGL context.
-- `src/mosaic/engine/platform/backend/vulkan/` contains the low-level Vulkan implementation. The backend is composed of these stages:
-  - `VulkanSurface`: instance, validation layer/debug messenger, and presentation surface
-  - `VulkanDevice`: physical-device selection and logical-device creation
-  - `VulkanSwapchain`: swapchain and framebuffer setup
-  - `VulkanGraphicsPipeline`: pipeline state for rendering
-  - `VulkanCommandPool`: command buffers and frame synchronization
-  - `VulkanBackend`: assembles the above pieces and drives `draw_frame()`
-- `src/mosaic/engine/utils/lifecycle/` provides lifecycle abstractions (`Runnable` and `Closable`) used by the engine and platform classes.
+- `src/mosaic/main.py` initializes `Config` from command-line arguments and creates `Application`.
+- `Application` owns `Engine` and closes it after `run()` returns.
+- `Engine` owns `Platform` and the abstract `Renderer`.
+- `Renderer` delegates `run()`, `resize()`, and `close()` to a `RenderDriver`.
+- `VulkanRenderer` is the current render driver. It owns the command pool and an ordered list of `RenderStage` objects.
+- `Platform` initializes GLFW, owns `GLFWWindow`, and owns `VulkanBackend`.
+- `VulkanBackend` owns the surface, physical/logical device, swapchain, and frame synchronization resources.
+
+The Vulkan implementation is split across:
+
+- `engine/platform/window/`: platform-independent `Window` abstraction and its GLFW implementation.
+- `engine/platform/backend/vulkan/vulkan_surface.py`: Vulkan instance, validation setup, debug messenger, and window surface.
+- `engine/platform/backend/vulkan/vulkan_device.py`: physical-device selection and logical-device/queue creation.
+- `engine/platform/backend/vulkan/vulkan_swapchain.py`: swapchain creation and swapchain image views.
+- `engine/platform/backend/vulkan/vulkan_frame_sync.py`: semaphores and in-flight fences.
+- `engine/platform/backend/vulkan/vulkan_backend.py`: presentation loop, swapchain acquisition/presentation, and swapchain recreation.
+- `engine/renderer/vulkan_renderer/vulkan_command_pool.py`: command pool and per-swapchain-image primary command buffers.
+- `engine/renderer/vulkan_renderer/vulkan_render_stage.py`: lifecycle contract for a recorded rendering stage.
+- `engine/renderer/vulkan_renderer/triangle_pass.py`: depth resources, descriptors, the graphics pipeline, texture/model loading, uniform updates, and draw recording.
+
+The low-level Vulkan resource helpers live under `engine/utils/vulkan/`. `memory.py`, `texture.py`, `shader.py`, `transition_image_layout.py`, and `debug.py` contain shared buffer, image, shader, synchronization, and result-checking operations.
 
 ## Key conventions and repository-specific patterns
 
-- Use the package-qualified import style already used throughout the repo (`from mosaic.engine...`), not relative imports.
-- Keep Vulkan and GLFW setup confined to `engine/platform` and `engine/platform/backend/vulkan`; do not spread raw graphics calls across unrelated modules.
-- The codebase strongly follows ownership/lifecycle cleanup: each object that allocates resources implements `close()` and parent objects shut down their children in reverse order.
-- Low-level Vulkan calls are typically wrapped in `check(...)` from `mosaic.engine.utils.vulkan.vulkan_utils` and use `ctypes`/`vk.*` structures directly. When touching this layer, follow the same pattern instead of introducing higher-level wrappers casually.
-- The repo is a work in progress, and linting currently reports issues in the engine layer. Treat `uv run ruff check src` as a required repo check before finishing changes, even though current output may fail until those issues are addressed.
-- The project is Python 3.14-oriented (`requires-python = ">=3.14"` in `pyproject.toml`), and the backend is very dependent on platform-specific Vulkan configuration and window lifecycle management.
+- Use package-qualified imports such as `from mosaic.engine...`; do not add relative imports.
+- `Closable`, `Runnable`, and `Resizable` define the lifecycle interfaces. Resource-owning objects implement `close()` and shutdown in reverse-construction order. Renderer resources must be released while the logical device is still alive.
+- Preserve the Vulkan resource ownership chain: `Application -> Engine -> Platform/Renderer -> VulkanBackend/RenderStages`. In the backend, close frame synchronization and swapchain resources before the device and instance.
+- Keep GLFW/window code under `engine/platform/window/` and Vulkan setup under `engine/platform/backend/vulkan/`. Keep reusable Vulkan data and resource operations in `engine/utils/vulkan/`.
+- Low-level Vulkan calls use `ctypes` structures and `vulkan_py as vk`. Check Vulkan return values with `mosaic.engine.utils.vulkan.debug.check(...)` unless a function intentionally handles a specific result such as swapchain out-of-date/suboptimal.
+- Use synchronization 2 (`vkCmdPipelineBarrier2`) and dynamic rendering (`vkCmdBeginRendering`/`vkCmdEndRendering`) for the existing rendering path. Do not assume render-pass/framebuffer abstractions exist.
+- Resize handling must handle zero-sized framebuffers. `GLFWWindow.wait_for_framebuffer()` blocks through `glfw.wait_events()` until the framebuffer is usable.
+- The current pass loads its model and texture from `important_directories` in `engine/utils/path_utils.py`, which maps to package assets and shaders. Keep model data, texture data, and shaders in `src/mosaic/assets/` and `src/mosaic/shaders/`.
+- Use the existing shader module loader and utility functions for GPU resources instead of creating unrelated wrappers.
+- Command-line configuration is parsed once in `main()` and accessed with `config.get_config()`. The `--performance-metrics` flag enables the `measure` decorator in `Renderer.run()`.
 
 ## Notes for future Copilot sessions
 
-- Prefer small, focused edits in the `engine/platform` and `engine/core` layers that match the existing architecture instead of introducing a second rendering abstraction.
-- When changing engine startup or teardown, verify the initialization/cleanup flow still follows `Application -> Engine -> Platform -> Window/Backend` ownership.
-- If new work adds a module, keep it under the appropriate `mosaic.engine.*` namespace and maintain the existing lifecycle and import conventions.
+- Before changing startup or teardown, trace the full initialization and close sequence.
+- When changing swapchain behavior, update or recreate `VulkanFrameSync`, `VulkanCommandPool`, swapchain-dependent render stages, and command buffer recording together.
+- When changing the rendering pass, update pipeline state, descriptors, uniform data, depth resources, draw recording, and resize cleanup together.
+- If adding a module, place it under the appropriate `mosaic.engine.*` namespace and follow the existing lifecycle and import conventions.
+- Run `uv run ruff check src` and `uv run ty check src` after code changes. Both are configured by `pyproject.toml`; static validation is the primary automated check because there is currently no test suite.
