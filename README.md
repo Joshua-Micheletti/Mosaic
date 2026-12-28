@@ -1,2 +1,60 @@
 # Mosaic
-Raster and Path Tracing rendering engine written in Python using Vulkan
+
+A general-purpose Vulkan rendering engine written in Python, with an
+incline towards making games. Currently renders a textured, indexed model
+with dynamic rendering and per-frame uniform updates.
+
+## Features
+
+- Vulkan 1.3 dynamic rendering with synchronization2
+- Slang → SPIR-V shader pipeline (`compile-shaders`)
+- Mipmapped anisotropic textures, depth buffer, per-swapchain-image
+  command buffers and uniform buffers
+- Resize-aware swapchain (projection follows the live window aspect)
+- GLFW windowing
+
+## Requirements
+
+- Python 3.14+
+- A Vulkan 1.3-capable GPU with current drivers
+- [uv](https://docs.astral.sh/uv/) for dependency management
+- [`slangc`](https://github.com/shader-slang/slang/releases) — only needed
+  to recompile shaders after editing `.slang` files; prebuilt SPIR-V is
+  committed, so running the engine works without it
+
+## Quick start
+
+```bash
+uv sync --group dev
+uv run mosaic
+```
+
+If you change anything under `src/mosaic/shaders/`:
+
+```bash
+uv run compile-shaders
+```
+
+## Project layout
+
+```
+src/mosaic/
+  main.py                 entry point
+  assets/                 models and textures
+  shaders/                Slang sources + the compile script
+  engine/
+    core/                 Application and Engine lifecycle
+    platform/             GLFW window and the Vulkan backend
+    renderer/             render drivers and passes
+    utils/                Vulkan helpers, lifecycle, telemetry
+```
+
+## Roadmap
+
+- Path tracing
+- Reusable mesh/model/texture asset system (splitting the starter pass)
+- Camera system and game-oriented engine features
+
+## License
+
+MIT — see [LICENSE](LICENSE).
