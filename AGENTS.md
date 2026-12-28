@@ -22,6 +22,7 @@ uv sync --group dev          # install deps + dev tooling
 uv run mosaic                # run the engine (entry point)
 uv run python -m mosaic.main # same thing
 uv run mosaic --no-vsync     # run without vsync (IMMEDIATE present mode)
+uv run mosaic --samples 4    # 4x MSAA (clamped to the GPU's supported counts)
 uv run mosaic -v             # debug-level logging (validation info messages)
 uv run ruff check src        # lint (required before finishing any change)
 uv run ty check src          # type check
@@ -73,7 +74,9 @@ src/mosaic/
         vulkan_texture.py        VulkanTexture: GPU image/view/sampler
         ubo.py                   UniformBufferObject
     utils/
-      config.py                  global mutable CONFIG (known wart)
+      config.py                  global mutable CONFIG (intentional — see
+                                 working notes; do not thread config
+                                 through constructors)
       logging_setup.py           root "mosaic" logger, stderr handler, level
       path_utils.py              PACKAGE_ROOT / important_directories
       lifecycle/                 Closable, Resizable, Runnable protocols
@@ -156,6 +159,18 @@ All quick-fix bugs are done (2026-12-28). Standing notes from those fixes:
   (`utils/logging_setup.py`, configured in `main()`); new modules use
   `logging.getLogger(__name__)`, never `print()`. `shaders/compile.py` is
   the one deliberate exception (build-tool progress on stdout).
+- The global mutable `CONFIG` in `utils/config.py` is **intentional**
+  (set once in `main()`, read via `get_config()` by `measure` and the
+  swapchain's present-mode/sample-count choice). Explicit config threading
+  through constructors was implemented, tried, and reverted — it hurt
+  readability more than the singleton did. Don't propose it again.
+- MSAA (`--samples N`, 1 = off): `VulkanSwapchain` picks the sample count
+  once via `utils/vulkan/sample_count.py` (single source of truth; it also
+  adds `TRANSFER_DST` to the swapchain usage when >1). `ScenePass` owns the
+  multisampled color target per swapchain image plus the depth image (which
+  must use the same sample count — Vulkan requires matching attachment
+  counts), renders into the target, and resolves with `vkCmdResolveImage`
+  inside the *same* command buffer, so backend/submission flow is unchanged.
 
 The `triangle_pass.py` split is done (2026-12-28): the pass is now
 `scene_pass.py` (`ScenePass`), with API-agnostic assets in `renderer/assets/`

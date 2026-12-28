@@ -33,8 +33,6 @@ code is heavily commented. Good foundations.
 
 ## Smaller polish
 
-- Global mutable `CONFIG` module state → pass the config object explicitly
-  (read by `measure` and by the swapchain's present-mode choice).
 - `.spv` files are committed; consider generating them at build time and
   gitignoring them.
 - No tests and no test scaffolding; even smoke tests for `find_memory_type`,
@@ -43,6 +41,24 @@ code is heavily commented. Good foundations.
   tomorrow; quantize or use a tolerance-based key if models get more complex.
 - `requires-python >= 3.14` is very bleeding-edge; consider lowering to 3.12+
   unless a 3.14 feature is actually needed.
+- MSAA targets and depth now live inside `ScenePass` (the swapchain keeps
+  only the sample-count choice and the `TRANSFER_DST` usage bit — done
+  2026-12-28, since a pass must match the depth sample count to its color
+  target and the swapchain was the wrong home for attachments).
+  **Trigger still standing: the deferred-rendering project** (planned —
+  multiple passes are expected). Do the extraction *as part of* that work,
+  shaped by its real requirements, not before:
+  - extract render-target ownership into a dedicated owner once more than
+    one pass needs attachments (a dedicated owner is the right shape when
+    G-buffer passes and the lighting pass share targets across pass
+    boundaries);
+  - the G-buffer is a *set* of color attachments plus depth, and the
+    lighting pass reads them as sampled images (SAMPLED usage, readable
+    layouts) — a different contract than today's color+depth+MSAA.
+  - deferred rendering breaks transparent MSAA: pick per-project between
+    resolving the G-buffer each frame, sample-rate shading, or a hybrid
+    (e.g. depth-mask MSAA). The current MSAA target → resolve → present
+    machinery survives as the composition end either way.
 
 ## Priority
 
@@ -98,3 +114,36 @@ changes):
   flag). Fixed the two malformed mip-level messages along the way, and the
   validation callback now tests severity bits properly instead of comparing
   magnitudes. `shaders/compile.py` keeps `print` (build-tool progress).
+- **MSAA (`--samples N`):** new flag (default 1 = off). `VulkanSwapchain`
+  picks the sample count once (clamped to
+  `framebufferColorSampleCounts` via `utils/vulkan/sample_count.py`,
+  WARNING on clamp) as the single source of truth; `ScenePass` owns one
+  multisampled color target per swapchain image (`COLOR_ATTACHMENT |
+  TRANSFER_SRC`, in the pass's `GpuObjects` bag, created next to the depth
+  resources); with MSAA on the swapchain images gain `TRANSFER_DST`
+  (resolve destination). `ScenePass` renders into the MSAA target and
+  resolves with `vkCmdResolveImage` **inside the same command buffer**, so
+  the backend's submit/semaphore/present flow is untouched; the depth image
+  follows the color sample count (spec requires matching attachment
+  counts). The graphics pipeline builder's existing `multisample` parameter
+  is now wired up. Design + three VUID corrections caught by the validation
+  layer on first launch are documented in `multisampling.md`. Verified:
+  ruff + ty clean; launches at 1/4/8 clean, 16→8 and 3→2 clamp with
+  warnings, `--samples 4 -v` validation-silent, MSAA teardown check passes.
+- **MSAA ownership moved to `ScenePass` (2026-12-28):** the multisampled
+  images/views and their creation code moved out of `VulkanSwapchain` into
+  the pass that records the resolve (a pass already owns depth, UBOs, and
+  the pipeline, and the depth sample count must match its color target —
+  the old split had one object reaching into another for that number).
+  `VulkanSwapchain` keeps the `sample_count` property (its only remaining
+  MSAA role) and no longer allocates or exposes any images for it.
+  Lifecycle is safe: the renderer always closes all passes before
+  `recreate_swapchain()`/`close()` tear the swapchain down. Verified: ruff +
+  ty clean; engine launched at 1x and 4x clean.
+- **Config design — decided, do not re-litigate:** the global mutable
+  `CONFIG` module state (`config.CONFIG` + `get_config()`, read by the
+  `@measure` decorator and the swapchain's present-mode choice) is
+  **intentional**. Passing the config object explicitly through the
+  constructor chain was implemented, tried, and reverted: the plumbing
+  hurt readability far more than the singleton wart did. Do not propose
+  or implement constructor threading of the config again.

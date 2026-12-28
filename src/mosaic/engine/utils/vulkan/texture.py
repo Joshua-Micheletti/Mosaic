@@ -43,6 +43,7 @@ def create_image(
     memory_properties: int,
     image_format: vk.VkFormat = vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
     mip_levels: int = 1,
+    samples: vk.VkSampleCountFlagBits = vk.VkSampleCountFlagBits.VK_SAMPLE_COUNT_1_BIT,
 ) -> tuple[vk.VkImage, vk.VkDeviceMemory]:
     """
     Create a vulkan image based on the provided settings.
@@ -57,6 +58,8 @@ def create_image(
         image_format (int): Vulkan format flag for the image
         mip_levels (int): Number of mipmaps to generate. Setting it to 0 will use the highest
                           amount of mip levels available
+        samples (VkSampleCountFlagBits): Multisample count of the image
+                          (1 disables multisampling)
 
     Returns:
         tuple[vk.VkImage, vk.VkDeviceMemory]: Created image and its associated memory
@@ -81,7 +84,7 @@ def create_image(
         extent=vk.VkExtent3D(width=width, height=height, depth=1),
         mipLevels=mip_levels,
         arrayLayers=1,
-        samples=vk.VkSampleCountFlagBits.VK_SAMPLE_COUNT_1_BIT,
+        samples=samples,
         tiling=tiling,
         usage=usage,
         sharingMode=vk.VkSharingMode.VK_SHARING_MODE_EXCLUSIVE,
@@ -184,6 +187,7 @@ def create_texture(
     image_format: vk.VkFormat = vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
     image_aspect: vk.VkImageAspectFlagBits = vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
     mip_levels: int = 1,
+    samples: vk.VkSampleCountFlagBits = vk.VkSampleCountFlagBits.VK_SAMPLE_COUNT_1_BIT,
 ) -> tuple[vk.VkImage, vk.VkImageView, vk.VkDeviceMemory]:
     """
     Create a vulkan image, image view and image memory.
@@ -201,6 +205,8 @@ def create_texture(
                                     Defaults to vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT
         mip_levels (int): Number of mipmaps to generate. Setting it to 0 will use the highest
                           amount of mip levels available
+        samples (VkSampleCountFlagBits): Multisample count of the image
+                           (1 disables multisampling)
 
     Returns:
         tuple[vk.VkImage, vk.VkImageView, vk.VkDeviceMemory]: Image, Image View and Image Memory
@@ -221,7 +227,15 @@ def create_texture(
 
     # create the image and associated memory
     texture_image, texture_image_memory = create_image(
-        device, width, height, tiling, usage, memory_properties, image_format, mip_levels=mip_levels
+        device,
+        width,
+        height,
+        tiling,
+        usage,
+        memory_properties,
+        image_format,
+        mip_levels=mip_levels,
+        samples=samples,
     )
     # create the image view from the image
     texture_image_view = create_image_view(

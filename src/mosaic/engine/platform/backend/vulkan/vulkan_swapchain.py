@@ -10,6 +10,7 @@ from mosaic.engine.utils.config import get_config
 from mosaic.engine.utils.lifecycle.closable import Closable
 from mosaic.engine.utils.vulkan.debug import check
 from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
+from mosaic.engine.utils.vulkan.sample_count import choose_sample_count
 from mosaic.engine.utils.vulkan.texture import create_image_view
 
 if TYPE_CHECKING:
@@ -35,10 +36,22 @@ class VulkanSwapchain(Closable):
     _swapchain_image_views: list[vk.VkImageView]
     _device: VulkanDevice
     _gpu_objects: GpuObjects
+    _sample_count: vk.VkSampleCountFlagBits
 
     @property
     def swapchain(self) -> vk.VkSwapchainKHR:
         return self._swapchain
+
+    @property
+    def sample_count(self) -> vk.VkSampleCountFlagBits:
+        """
+        MSAA sample count chosen at construction, clamped to the GPU.
+
+        Single source of truth for the sample count: the scene pass reads
+        this to size its own multisampled targets, and this class uses it to
+        add TRANSFER_DST to the swapchain usage when resolving.
+        """
+        return self._sample_count
 
     @property
     def swapchain_format(self) -> vk.VkFormat:
@@ -60,6 +73,17 @@ class VulkanSwapchain(Closable):
         self, width: int, height: int, device: VulkanDevice, surface: VulkanSurface
     ) -> None:
         self._device = device
+
+        # choose the MSAA sample count once, clamped to what the GPU
+        # supports; this class keeps it as the single source of truth (it
+        # needs it for the TRANSFER_DST usage bit below) and the scene pass
+        # reads it to size its own multisampled targets — the targets
+        # themselves are owned by the pass, not by the swapchain
+        requested_samples = get_config().samples
+        self._sample_count = choose_sample_count(
+            device.physical_device_properties, requested_samples
+        )
+
         # the bag unwinds in reverse registration order: the image views were
         # registered after the swapchain, so close() destroys the views first
         # (they point at swapchain images) and the swapchain last
@@ -171,6 +195,12 @@ class VulkanSwapchain(Closable):
             )
 
         # create the swapchain with the chosen parameters.
+        # when MSAA is on the swapchain images are resolve destinations
+        # (the scene pass renders into its own multisampled targets instead),
+        # so they additionally advertise TRANSFER_DST — the COLOR_ATTACHMENT
+        # bit stays set because image views may only be created from images
+        # with one of the viewable usage bits (VUID-image-04441), and the
+        # view list is part of this class's API either way.
         create_info = vk.VkSwapchainCreateInfoKHR(
             surface=surface.surface,
             minImageCount=image_count,
@@ -178,7 +208,12 @@ class VulkanSwapchain(Closable):
             imageColorSpace=chosen_format.colorSpace,
             imageExtent=extent,
             imageArrayLayers=1,
-            imageUsage=vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            imageUsage=vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+            | (
+                vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                if int(self._sample_count) > 1
+                else 0
+            ),
             imageSharingMode=sharing_mode,
             queueFamilyIndexCount=index_count,
             pQueueFamilyIndices=indices_ptr,

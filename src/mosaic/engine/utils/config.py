@@ -19,6 +19,9 @@ class Config:
     # when True the log level drops to DEBUG, surfacing validation info
     # messages and other noisy-but-useful engine logs
     verbose: bool = False
+    # number of MSAA samples per pixel (1 disables MSAA); the swapchain
+    # clamps this to the largest count the GPU supports
+    samples: int = 1
 
     @classmethod
     def from_args(cls, argv: Sequence[str] | None = None) -> Config:
@@ -46,12 +49,20 @@ class Config:
             action="store_true",
             help="log at DEBUG level (validation info messages, engine debug logs)",
         )
+        parser.add_argument(
+            "--samples",
+            type=int,
+            default=1,
+            metavar="N",
+            help="antialias with N samples per pixel (1 disables MSAA; clamped to GPU support)",
+        )
         args = parser.parse_args(argv)
 
         return cls(
             performance_metrics=args.performance_metrics,
             vsync=args.vsync,
             verbose=args.verbose,
+            samples=args.samples,
         )
 
 
