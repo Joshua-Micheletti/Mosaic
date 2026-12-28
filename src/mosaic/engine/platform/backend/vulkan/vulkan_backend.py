@@ -3,7 +3,7 @@
 import ctypes
 from ctypes import byref, c_uint32, pointer
 from enum import IntEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import vulkan_py as vk
 
@@ -65,6 +65,7 @@ class VulkanBackend(Closable):
         )
         # https://github.com/StormMGamming41/vulkan-py/blob/main/examples/hello_triangle.py#L21
 
+    @override
     def close(self) -> None:
         """Closing routine."""
         self.wait_idle()

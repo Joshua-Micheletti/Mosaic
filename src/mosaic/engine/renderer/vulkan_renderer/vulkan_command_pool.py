@@ -1,7 +1,7 @@
 """Vulkan Command Module."""
 
 from ctypes import byref
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import vulkan_py as vk
 
@@ -32,6 +32,7 @@ class VulkanCommandPool(Closable):
         self._create_command_pool(device)
         self._create_command_buffers(device, command_buffer_count)
 
+    @override
     def close(self) -> None:
         """Close the command pool."""
         self._device.device.vkDestroyCommandPool(self._command_pool, None)

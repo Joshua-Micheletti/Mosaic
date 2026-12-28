@@ -1,5 +1,7 @@
 """Engine Module."""
 
+from typing import override
+
 from mosaic.engine.platform.platform import Platform
 from mosaic.engine.renderer.renderer import Renderer
 from mosaic.engine.renderer.vulkan_renderer.vulkan_renderer import VulkanRenderer
@@ -14,6 +16,7 @@ class Engine(Closable, Runnable):
         self._platform = Platform()
         self._renderer = Renderer(driver=VulkanRenderer(self._platform.backend))
 
+    @override
     def run(self) -> None:
         """Run the render loop until the window is closed."""
         while not self._platform.window.should_close:
@@ -25,6 +28,7 @@ class Engine(Closable, Runnable):
 
             self._renderer.run()
 
+    @override
     def close(self) -> None:
         """Close the engine and clean up resources."""
         self._renderer.close()

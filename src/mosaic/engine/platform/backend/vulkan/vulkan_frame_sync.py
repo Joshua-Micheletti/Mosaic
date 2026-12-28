@@ -1,7 +1,7 @@
 """Vulkan per-frame synchronization resources."""
 
 from ctypes import byref
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import vulkan_py as vk
 
@@ -50,6 +50,7 @@ class VulkanFrameSync(Closable):
         """Advance the frame slot."""
         self._current_frame = (self._current_frame + 1) % self._MAX_FRAMES_IN_FLIGHT
 
+    @override
     def close(self) -> None:
         """Destroy synchronization resources."""
         for semaphore in self._image_available_semaphores:

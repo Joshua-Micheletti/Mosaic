@@ -2,7 +2,7 @@
 
 import ctypes
 from ctypes import byref, c_uint32
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 import vulkan_py as vk
 
@@ -58,6 +58,7 @@ class VulkanSwapchain(Closable):
         self._create_swapchain(width, height, device, surface)
         self._create_image_views(device)
 
+    @override
     def close(self) -> None:
         """Close the swapchain."""
         for view in self._swapchain_image_views:

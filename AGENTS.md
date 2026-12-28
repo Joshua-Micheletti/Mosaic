@@ -22,6 +22,16 @@ uv run ty check src          # type check
 uv run compile-shaders       # recompile Slang shaders to SPIR-V
 ```
 
+**Required after every change to source code, before reporting back:**
+
+```powershell
+uv run ruff check . --fix    # apply all safe auto-fixes
+uv run ruff format .         # format
+```
+
+Then re-run `uv run ruff check src` and `uv run ty check src` to confirm the
+tree is clean.
+
 There is no test suite yet. Validation = ruff + ty + launching the engine.
 When adding tests, use pytest (add it to the `dev` dependency group).
 
@@ -66,6 +76,9 @@ Preserve this when touching startup or teardown.
   existing ctypes/vk.* struct pattern in the backend layer.
 - Ownership/lifecycle: every allocating object implements `close()`; parents
   destroy children in reverse creation order.
+- Decorate every overridden method with `@override` (from `typing`, already
+  used in the codebase, e.g. `triangle_pass.py`). When adding a new method
+  that overrides a base-class method, add the decorator in the same change.
 - Python 3.14 target (`requires-python >= 3.14`), line length 100,
   ruff `select = ALL` with a curated ignore list. Don't silence new rules
   casually — fix or justify.
@@ -79,9 +92,10 @@ Preserve this when touching startup or teardown.
 
 1. **Small, scoped tasks.** One concern per change. Read the relevant files
    before editing; prefer minimal edits over rewrites.
-2. **Verify before done.** After each change: `uv run ruff check src`,
-   `uv run ty check src`, and launch the engine if the change touches runtime
-   behavior. Never claim a graphics change works without running it.
+2. **Verify before done.** After each change: `uv run ruff check . --fix`,
+   `uv run ruff format .`, then `uv run ruff check src` and `uv run ty check
+   src`, and launch the engine if the change touches runtime behavior. Never
+   claim a graphics change works without running it.
 3. **Shaders:** if `.slang` changes, run `uv run compile-shaders` before
    testing the engine.
 4. **No unreviewed drive-by refactors.** If you notice unrelated issues while
@@ -91,13 +105,14 @@ Preserve this when touching startup or teardown.
 
 ## Current priorities (from REVIEW.md, 2026-12-28)
 
-1. Quick fixes: startup leak in `Platform.__init__`, misleading `frame_index`,
-   stale pyproject isort config (`known-first-party = ["myproject"]`).
+1. Quick fixes: misleading `frame_index`, stale pyproject isort config
+   (`known-first-party = ["myproject"]`).
    Note: `elapsed_seconds = 0` in `triangle_pass.py` is intentional
    (animation pinned off) — do not "fix" it.
-   (Fixed 2026-12-28: aspect ratio now from live swapchain extent; shader
-   paths resolved via `important_directories["shaders"]` — keep new asset
-   paths package-relative the same way.)
+   (Fixed 2026-12-28: aspect ratio from live swapchain extent; shader paths
+   via `important_directories["shaders"]` — keep new asset paths
+   package-relative; `Platform.__init__` is atomic with try/except unwind —
+   keep new Platform construction inside that try block.)
 2. Split `triangle_pass.py` into reusable `Mesh`/`Model`/`Texture` asset
    classes and a pipeline-builder helper.
 3. Collapse the 5-layer abstraction stack (Application/Engine/Renderer/

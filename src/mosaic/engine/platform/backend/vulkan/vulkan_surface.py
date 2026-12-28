@@ -1,7 +1,7 @@
 """Vulkan Surface."""
 
 from ctypes import _Pointer, byref, c_char_p, c_void_p, pointer
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import glfw
 import vulkan_py as vk
@@ -37,6 +37,7 @@ class VulkanSurface(Closable):
         self._init_debug()
         self._init_surface(window)
 
+    @override
     def close(self) -> None:
         """Closing routine."""
         self._instance.vkDestroySurfaceKHR(self._surface, None)

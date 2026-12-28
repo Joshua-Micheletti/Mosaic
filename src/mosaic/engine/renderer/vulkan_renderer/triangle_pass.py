@@ -268,8 +268,7 @@ class TrianglePass(RenderStage):
                 # Use the live swapchain extent so the projection matches the
                 # viewport on every resize (hardcoding 1280/720 distorts the
                 # image whenever the window is not at that aspect ratio).
-                self._swapchain.swapchain_extent.width
-                / self._swapchain.swapchain_extent.height,
+                self._swapchain.swapchain_extent.width / self._swapchain.swapchain_extent.height,
                 0.1,
                 10.0,
             ),
@@ -514,12 +513,8 @@ class TrianglePass(RenderStage):
         # load the shaders (paths are package-relative, so the engine can be
         # launched from any working directory)
         shader_dir = important_directories["shaders"]
-        vert_module = load_shader_module(
-            self._device.device, shader_dir / "triangle.vert.spv"
-        )
-        frag_module = load_shader_module(
-            self._device.device, shader_dir / "triangle.frag.spv"
-        )
+        vert_module = load_shader_module(self._device.device, shader_dir / "triangle.vert.spv")
+        frag_module = load_shader_module(self._device.device, shader_dir / "triangle.frag.spv")
 
         # set the shaders in the pipeline stage
         vert_stage = vk.VkPipelineShaderStageCreateInfo(
