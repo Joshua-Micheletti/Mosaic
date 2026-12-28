@@ -511,12 +511,14 @@ class TrianglePass(RenderStage):
         )
 
     def _create_graphics_pipeline(self) -> None:
-        # load the shaders
+        # load the shaders (paths are package-relative, so the engine can be
+        # launched from any working directory)
+        shader_dir = important_directories["shaders"]
         vert_module = load_shader_module(
-            self._device.device, "./src/mosaic/shaders/triangle.vert.spv"
+            self._device.device, shader_dir / "triangle.vert.spv"
         )
         frag_module = load_shader_module(
-            self._device.device, "./src/mosaic/shaders/triangle.frag.spv"
+            self._device.device, shader_dir / "triangle.frag.spv"
         )
 
         # set the shaders in the pipeline stage

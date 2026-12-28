@@ -91,11 +91,13 @@ Preserve this when touching startup or teardown.
 
 ## Current priorities (from REVIEW.md, 2026-12-28)
 
-1. Quick fixes: hardcoded `1280/720` aspect ratio, CWD-relative shader paths,
-   startup leak in `Platform.__init__`, misleading `frame_index`, stale
-   pyproject isort config (`known-first-party = ["myproject"]`).
+1. Quick fixes: startup leak in `Platform.__init__`, misleading `frame_index`,
+   stale pyproject isort config (`known-first-party = ["myproject"]`).
    Note: `elapsed_seconds = 0` in `triangle_pass.py` is intentional
    (animation pinned off) — do not "fix" it.
+   (Fixed 2026-12-28: aspect ratio now from live swapchain extent; shader
+   paths resolved via `important_directories["shaders"]` — keep new asset
+   paths package-relative the same way.)
 2. Split `triangle_pass.py` into reusable `Mesh`/`Model`/`Texture` asset
    classes and a pipeline-builder helper.
 3. Collapse the 5-layer abstraction stack (Application/Engine/Renderer/
