@@ -25,11 +25,11 @@ class RenderStage(Closable, Resizable):
         """
 
     @abstractmethod
-    def update(self, frame_index: int) -> None:
+    def update(self, image_index: int) -> None:
         """
-        Update the render stage for the required frame index.
+        Update the render stage for the image that was just acquired.
 
         Args:
-            frame_index (int): Current frame index
+            image_index (int): Index of the swapchain image being rendered to.
 
         """

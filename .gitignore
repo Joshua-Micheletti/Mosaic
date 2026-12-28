@@ -224,3 +224,5 @@ __marimo__/
 *.spv
 
 *.txt
+
+agent-temp/

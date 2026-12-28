@@ -250,7 +250,7 @@ class TrianglePass(RenderStage):
         )
 
     @override
-    def update(self, frame_index: int) -> None:
+    def update(self, image_index: int) -> None:
         elapsed_seconds = time.perf_counter() - self._start_time
         elapsed_seconds = 0
 
@@ -276,7 +276,9 @@ class TrianglePass(RenderStage):
 
         packed_ubo = ubo.to_bytes()
 
-        ctypes.memmove(self._uniform_buffers_mapped[frame_index], packed_ubo, len(packed_ubo))
+        # The backend hands us the acquired swapchain image index (not a frame
+        # counter), and per-image UBOs/descriptor sets are indexed to match.
+        ctypes.memmove(self._uniform_buffers_mapped[image_index], packed_ubo, len(packed_ubo))
 
     @override
     def resize(self, width: int = 0, height: int = 0) -> None:

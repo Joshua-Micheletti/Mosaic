@@ -86,6 +86,6 @@ class VulkanRenderer(RenderDriver):
                 "vkEndCommandBuffer",
             )
 
-    def _update_render_stages(self, frame_index: int) -> None:
+    def _update_render_stages(self, image_index: int) -> None:
         for render_pass in self._passes:
-            render_pass.update(frame_index)
+            render_pass.update(image_index)

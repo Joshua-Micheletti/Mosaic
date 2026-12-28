@@ -100,19 +100,25 @@ Preserve this when touching startup or teardown.
    testing the engine.
 4. **No unreviewed drive-by refactors.** If you notice unrelated issues while
    working, add them to `REVIEW.md` instead of fixing them in the same change.
-5. **REVIEW.md is the backlog.** Update it when items are fixed. Do not start
+5. **Temp files go in `agent-temp/`.** Any temporary file an agent needs
+   (logs, scratch scripts, test output) must be created inside
+   `<project-root>/agent-temp/`, never at the repo root or elsewhere. The
+   folder is gitignored. Clean up files there when done if they are no longer
+   useful.
+6. **REVIEW.md is the backlog.** Update it when items are fixed. Do not start
    major refactors it warns against without the user's go-ahead.
 
 ## Current priorities (from REVIEW.md, 2026-12-28)
 
-1. Quick fixes: misleading `frame_index`, stale pyproject isort config
-   (`known-first-party = ["myproject"]`).
+1. Quick fix: stale pyproject isort config (`known-first-party = ["myproject"]`).
    Note: `elapsed_seconds = 0` in `triangle_pass.py` is intentional
    (animation pinned off) — do not "fix" it.
    (Fixed 2026-12-28: aspect ratio from live swapchain extent; shader paths
    via `important_directories["shaders"]` — keep new asset paths
    package-relative; `Platform.__init__` is atomic with try/except unwind —
-   keep new Platform construction inside that try block.)
+   keep new Platform construction inside that try block; `update()` takes
+   `image_index`, not a frame counter — per-image UBO/descriptor indexing is
+   intentional.)
 2. Split `triangle_pass.py` into reusable `Mesh`/`Model`/`Texture` asset
    classes and a pipeline-builder helper.
 3. Collapse the 5-layer abstraction stack (Application/Engine/Renderer/
