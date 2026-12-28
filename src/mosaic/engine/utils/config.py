@@ -16,6 +16,9 @@ class Config:
     # when False the swapchain presents with VK_PRESENT_MODE_IMMEDIATE_KHR
     # (no wait for the monitor refresh, possible tearing, no frame cap)
     vsync: bool = True
+    # when True the log level drops to DEBUG, surfacing validation info
+    # messages and other noisy-but-useful engine logs
+    verbose: bool = False
 
     @classmethod
     def from_args(cls, argv: Sequence[str] | None = None) -> Config:
@@ -37,9 +40,19 @@ class Config:
             action="store_false",
             help="present frames as soon as they are rendered instead of waiting for the display",
         )
+        parser.add_argument(
+            "-v",
+            "--verbose",
+            action="store_true",
+            help="log at DEBUG level (validation info messages, engine debug logs)",
+        )
         args = parser.parse_args(argv)
 
-        return cls(performance_metrics=args.performance_metrics, vsync=args.vsync)
+        return cls(
+            performance_metrics=args.performance_metrics,
+            vsync=args.vsync,
+            verbose=args.verbose,
+        )
 
 
 CONFIG: Config | None = None

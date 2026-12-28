@@ -1,5 +1,6 @@
 """Performance Telemetry module."""
 
+import logging
 from functools import wraps
 from time import perf_counter
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
@@ -12,10 +13,12 @@ if TYPE_CHECKING:
 P = ParamSpec("P")
 R = TypeVar("R")
 
+logger = logging.getLogger(__name__)
+
 
 def measure[**P, R](func: Callable[P, R]) -> Callable[P, R]:
     """
-    Decorate a function to print how long each call takes.
+    Decorate a function to log how long each call takes (INFO level).
 
     Args:
         func (Callable[P, R]): Function to measure.
@@ -36,6 +39,6 @@ def measure[**P, R](func: Callable[P, R]) -> Callable[P, R]:
             return func(*args, **kwargs)
         finally:
             elapsed_ms = (perf_counter() - start) * 1000
-            print(f"{function_name}: {elapsed_ms:.2f} ms")
+            logger.info("%s: %.2f ms", function_name, elapsed_ms)
 
     return wrapper

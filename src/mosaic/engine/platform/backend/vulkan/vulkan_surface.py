@@ -1,5 +1,6 @@
 """Vulkan Surface."""
 
+import logging
 from ctypes import _Pointer, byref, c_char_p, c_void_p, pointer
 from typing import TYPE_CHECKING, override
 
@@ -8,6 +9,8 @@ import vulkan_py as vk
 
 from mosaic.engine.utils.lifecycle.closable import Closable
 from mosaic.engine.utils.vulkan.debug import check
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ty_extensions._internal import Unknown
@@ -82,7 +85,9 @@ class VulkanSurface(Closable):
 
         if result != vk.VkResult.VK_SUCCESS:
             # most likely VK_ERROR_LAYER_NOT_PRESENT - SDK's validation layer not installed
-            print(f"[!] Instance creation with validation failed ({result}), retrying without it")
+            logger.warning(
+                "Instance creation with validation failed (%s), retrying without it", result
+            )
             create_info.enabledLayerCount = 0
             create_info.ppEnabledLayerNames = None
             create_info.enabledExtensionCount -= 1  # drop debug_utils too, nothing to feed it
@@ -138,12 +143,13 @@ class VulkanSurface(Closable):
 
         severity_flags = vk.VkDebugUtilsMessageSeverityFlagBitsEXT
 
-        if severity >= severity_flags.VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT:
-            tag = "ERROR"
-        elif severity >= severity_flags.VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT:
-            tag = "WARN"
+        # the severity argument is a bit flag, so test each bit rather than
+        # comparing magnitudes; info-level validation chatter is the noisiest
+        # and only shows up with --verbose (DEBUG), errors always surface
+        if severity & severity_flags.VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT:
+            logger.error(message)
+        elif severity & severity_flags.VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT:
+            logger.warning(message)
         else:
-            tag = "INFO"
-
-        print(f"[validation:{tag}] {message}")
+            logger.debug(message)
         return 0  # VK_FALSE - don't abort the call that triggered this

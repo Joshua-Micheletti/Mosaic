@@ -1,5 +1,6 @@
 """Vulkan Texture Util Module."""
 
+import logging
 import math
 from ctypes import byref, pointer
 from dataclasses import dataclass
@@ -19,6 +20,8 @@ from mosaic.engine.utils.vulkan.memory import (
 
 if TYPE_CHECKING:
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -65,9 +68,10 @@ def create_image(
         if mip_levels == 0:
             mip_levels = max_mip_levels
         elif max_mip_levels < mip_levels:
-            print(
-                "Max mip levels surpassed in create_image."
-                f"Max: {max_mip_levels}, Given: {mip_levels}"
+            logger.warning(
+                "Max mip levels surpassed in create_image. Max: %s, given: %s",
+                max_mip_levels,
+                mip_levels,
             )
             mip_levels = max_mip_levels
 
@@ -208,9 +212,10 @@ def create_texture(
         if mip_levels == 0:
             mip_levels = max_mip_levels
         elif max_mip_levels < mip_levels:
-            print(
-                "Max mip levels surpassed in create_texture."
-                f"Max: {max_mip_levels}, Given: {mip_levels}"
+            logger.warning(
+                "Max mip levels surpassed in create_texture. Max: %s, given: %s",
+                max_mip_levels,
+                mip_levels,
             )
             mip_levels = max_mip_levels
 
@@ -261,9 +266,10 @@ def create_texture_from_image(
         if mip_levels == 0:
             mip_levels = max_mip_levels
         elif max_mip_levels < mip_levels:
-            print(
-                "Max mip levels surpassed in create_texture_from_image.",
-                f"Max: {max_mip_levels}, Given: {mip_levels}",
+            logger.warning(
+                "Max mip levels surpassed in create_texture_from_image. Max: %s, given: %s",
+                max_mip_levels,
+                mip_levels,
             )
             mip_levels = max_mip_levels
 

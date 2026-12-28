@@ -27,10 +27,7 @@ code is heavily commented. Good foundations.
    calls it (passes get fully recreated instead), and the `resize(width,
    height)` parameters are ignored everywhere. Either wire it up (much cheaper
    than recreating passes) or delete it.
-3. **Replace `print()` with `logging`** — GPU name, validation messages, and
-   perf metrics all print. Validation spam in particular deserves level
-   control.
-4. **Add a pipeline cache** — the pipeline is created with `VkPipelineCache(0)`;
+3. **Add a pipeline cache** — the pipeline is created with `VkPipelineCache(0)`;
    shader recompilation on every launch will be slow once there are more
    pipelines.
 
@@ -92,3 +89,12 @@ changes):
   `VulkanSurface` keep explicit `close()` (single handle / no `VkDevice` to
   inject). Verified with ruff + ty + engine launch + a full construction →
   `Application.close()` teardown run (`agent-temp/teardown_check.py`).
+- **`print()` → `logging`:** engine logs go through the `logging` module
+  under the `mosaic` root (`utils/logging_setup.py`, configured once in
+  `main()`, output to stderr). GPU name and perf metrics are INFO; the
+  instance-retry message and mip-level clamps are WARNING; the validation
+  callback maps severity bits to log levels with info-level chatter at
+  DEBUG — hidden unless `-v`/`--verbose` is passed (new `Config.verbose`
+  flag). Fixed the two malformed mip-level messages along the way, and the
+  validation callback now tests severity bits properly instead of comparing
+  magnitudes. `shaders/compile.py` keeps `print` (build-tool progress).

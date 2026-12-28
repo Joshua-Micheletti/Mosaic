@@ -1,5 +1,6 @@
 """Vulkan Device Module."""
 
+import logging
 from ctypes import byref, c_char_p, c_float, c_uint32, c_void_p, cast, pointer
 from typing import override
 
@@ -7,6 +8,8 @@ import vulkan_py as vk
 
 from mosaic.engine.utils.lifecycle.closable import Closable
 from mosaic.engine.utils.vulkan.debug import check
+
+logger = logging.getLogger(__name__)
 
 
 class VulkanDevice(Closable):
@@ -167,7 +170,7 @@ class VulkanDevice(Closable):
             byref(self._physical_device_properties),
         )
 
-        print(f"Using GPU: {name} (graphics family={gfx}, present family={present})")
+        logger.info("Using GPU: %s (graphics family=%s, present family=%s)", name, gfx, present)
 
     def _create_logical_device(self, instance: vk.Instance) -> None:
         # one VkDeviceQueueCreateInfo per *unique* family index is required by

@@ -22,6 +22,7 @@ uv sync --group dev          # install deps + dev tooling
 uv run mosaic                # run the engine (entry point)
 uv run python -m mosaic.main # same thing
 uv run mosaic --no-vsync     # run without vsync (IMMEDIATE present mode)
+uv run mosaic -v             # debug-level logging (validation info messages)
 uv run ruff check src        # lint (required before finishing any change)
 uv run ty check src          # type check
 uv run compile-shaders       # recompile Slang shaders to SPIR-V
@@ -73,6 +74,7 @@ src/mosaic/
         ubo.py                   UniformBufferObject
     utils/
       config.py                  global mutable CONFIG (known wart)
+      logging_setup.py           root "mosaic" logger, stderr handler, level
       path_utils.py              PACKAGE_ROOT / important_directories
       lifecycle/                 Closable, Resizable, Runnable protocols
       media/image/               image loading (Pillow)
@@ -150,6 +152,10 @@ All quick-fix bugs are done (2026-12-28). Standing notes from those fixes:
   construction inside that try block.
 - `update()` takes `image_index`, not a frame counter — per-image
   UBO/descriptor indexing is intentional.
+- Engine logging goes through `logging` under the `mosaic` root
+  (`utils/logging_setup.py`, configured in `main()`); new modules use
+  `logging.getLogger(__name__)`, never `print()`. `shaders/compile.py` is
+  the one deliberate exception (build-tool progress on stdout).
 
 The `triangle_pass.py` split is done (2026-12-28): the pass is now
 `scene_pass.py` (`ScenePass`), with API-agnostic assets in `renderer/assets/`
@@ -157,6 +163,7 @@ and Vulkan GPU wrappers in `vulkan_renderer/`. Next up, in order:
 
 1. Collapse the 5-layer abstraction stack (Application/Engine/Renderer/
    RenderDriver/VulkanRenderer) — several layers add no value yet.
-2. Then: logging instead of `print()`, pipeline cache, test scaffolding.
-   (RAII-style GPU handles are done — see `GpuObjects` in
-   `utils/vulkan/gpu_objects.py`.)
+2. Then: pipeline cache, test scaffolding. (RAII-style GPU handles and
+   `print()` → `logging` are done — see `GpuObjects` in
+   `utils/vulkan/gpu_objects.py` and `configure_logging` in
+   `utils/logging_setup.py`.)
