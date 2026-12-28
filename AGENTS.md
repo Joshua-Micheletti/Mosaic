@@ -21,10 +21,16 @@ Conventions) so a future backend can consume the same assets.
 uv sync --group dev          # install deps + dev tooling
 uv run mosaic                # run the engine (entry point)
 uv run python -m mosaic.main # same thing
+uv run mosaic --no-vsync     # run without vsync (IMMEDIATE present mode)
 uv run ruff check src        # lint (required before finishing any change)
 uv run ty check src          # type check
 uv run compile-shaders       # recompile Slang shaders to SPIR-V
+uv run pdoc --output-dir docs mosaic   # regenerate API docs (gitignored)
 ```
+
+pdoc prints `NameError`-style warnings for TYPE_CHECKING-only annotations on
+private class attributes (a Python 3.14 lazy-annotation quirk). They are
+expected and harmless — the generated pages are complete.
 
 **Required after every change to source code, before reporting back:**
 

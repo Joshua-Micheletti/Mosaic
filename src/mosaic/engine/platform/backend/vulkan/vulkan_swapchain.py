@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, override
 
 import vulkan_py as vk
 
+from mosaic.engine.utils.config import get_config
 from mosaic.engine.utils.lifecycle.closable import Closable
 from mosaic.engine.utils.vulkan.debug import check
 from mosaic.engine.utils.vulkan.texture import create_image_view
@@ -127,6 +128,15 @@ class VulkanSwapchain(Closable):
         # (Skips frames if the queue is full, but always presents the most recent frame)
         if vk.VkPresentModeKHR.VK_PRESENT_MODE_MAILBOX_KHR in list(modes):
             present_mode = vk.VkPresentModeKHR.VK_PRESENT_MODE_MAILBOX_KHR
+
+        # --no-vsync: prefer IMMEDIATE, which shows frames the moment they are
+        # rendered without waiting for the monitor refresh — this removes the
+        # display's frame cap at the cost of possible screen tearing. Falls
+        # back silently if the device does not advertise the mode.
+        if not get_config().vsync and (
+            vk.VkPresentModeKHR.VK_PRESENT_MODE_IMMEDIATE_KHR in list(modes)
+        ):
+            present_mode = vk.VkPresentModeKHR.VK_PRESENT_MODE_IMMEDIATE_KHR
 
         # if the extent is valid, use it, otherwise, use the window size as the extent.
         if caps.currentExtent.width != INVALID_EXTENT_SIZE:

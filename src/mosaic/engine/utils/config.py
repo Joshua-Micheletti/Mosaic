@@ -13,6 +13,9 @@ class Config:
     """Application configuration object."""
 
     performance_metrics: bool = False
+    # when False the swapchain presents with VK_PRESENT_MODE_IMMEDIATE_KHR
+    # (no wait for the monitor refresh, possible tearing, no frame cap)
+    vsync: bool = True
 
     @classmethod
     def from_args(cls, argv: Sequence[str] | None = None) -> Config:
@@ -28,9 +31,15 @@ class Config:
         """
         parser = argparse.ArgumentParser()
         parser.add_argument("--performance-metrics", action="store_true")
+        parser.add_argument(
+            "--no-vsync",
+            dest="vsync",
+            action="store_false",
+            help="present frames as soon as they are rendered instead of waiting for the display",
+        )
         args = parser.parse_args(argv)
 
-        return cls(performance_metrics=args.performance_metrics)
+        return cls(performance_metrics=args.performance_metrics, vsync=args.vsync)
 
 
 CONFIG: Config | None = None
