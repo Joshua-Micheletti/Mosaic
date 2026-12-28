@@ -26,6 +26,9 @@ class UniformBufferObject:
             bytes: Contiguous bytes representing the UBO data.
 
         """
+        # glm matrices are column-major and the shader reads them as column-
+        # major mat4, so flatten each matrix column by column — 3 matrices of
+        # 16 floats = 48 floats, std140-compatible
         values = (
             float(matrix[column][row])
             for matrix in (self.model, self.view, self.proj)

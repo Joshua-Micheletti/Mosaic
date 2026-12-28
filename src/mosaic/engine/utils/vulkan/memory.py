@@ -23,6 +23,9 @@ def find_memory_type(
 ) -> int:
     """Find a physical-device memory type matching the filter and required properties."""
     for index in range(memory_properties.memoryTypeCount):
+        # type_filter is a bitmask: bit i set means memory type i can be used
+        # for the resource; the type must also offer *all* the requested
+        # property flags (hence the & properties == properties check)
         if (type_filter & (1 << index)) and (
             memory_properties.memoryTypes[index].propertyFlags & properties
         ) == properties:
@@ -39,7 +42,7 @@ def create_and_fill_gpu_buffer(
     Create and fill a GPU ready buffer.
 
     Args:
-        data (Any): Data to load in the buffer
+        data (bytes): Data to load in the buffer
         device (VulkanDevice): Vulkan device for sending operations
         usage (int): vk.VkBufferUsageFlagBits enumerator
         command_pool (vk.VkCommandPool): Command pool to queue the command for copying data
@@ -60,7 +63,7 @@ def create_and_fill_gpu_buffer(
     # load the data to the staging buffer CPU wise
     load_data_to_buffer(data, device, staging_buffer_memory)
 
-    # create the vertex buffer that is optimized for the GPU and invisible by the CPU
+    # create the GPU-side buffer, optimized for the GPU and invisible to the CPU
     (buffer, buffer_memory) = create_buffer(
         data_length=len(data),
         device=device,
@@ -106,7 +109,6 @@ def create_buffer(
     buffer_info = vk.VkBufferCreateInfo(
         size=data_length,
         usage=usage,
-        # usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
         sharingMode=vk.VkSharingMode.VK_SHARING_MODE_EXCLUSIVE,
     )
 
@@ -127,8 +129,6 @@ def create_buffer(
         memoryTypeIndex=find_memory_type(
             type_filter=memory_requirements.memoryTypeBits,
             properties=properties,
-            # properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-            #| vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             memory_properties=memory_properties,
         ),
     )

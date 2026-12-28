@@ -37,6 +37,8 @@ def load_image(image_path: str | Path, mode: str = "RGBA") -> Image.Image:
 
         pixels = converted.tobytes()
 
+        # every mode we load has 4 bytes per pixel (RGBA); a short buffer
+        # means the decoder handed back incomplete data
         if len(pixels) != width * height * 4:
             error = "Image decode returned incomplete pixel data"
             raise RuntimeError(error)

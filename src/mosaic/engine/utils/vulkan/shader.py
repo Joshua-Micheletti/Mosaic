@@ -27,6 +27,8 @@ def load_shader_module(device: vk.Device, path: Path | str) -> vk.VkShaderModule
     """
     with Path(path).open("rb") as shader_file:
         code = shader_file.read()
+    # SPIR-V code is an array of 32-bit words; view the raw bytes as such so
+    # the driver receives a valid uint32 pointer in pCode
     word_count = len(code) // 4
     buffer: Array[c_uint32] = (c_uint32 * word_count).from_buffer_copy(code)
     create_info = vk.VkShaderModuleCreateInfo(codeSize=len(code), pCode=buffer)

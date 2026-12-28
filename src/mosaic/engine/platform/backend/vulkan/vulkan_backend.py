@@ -54,6 +54,8 @@ class VulkanBackend(Closable):
         return self._frame_sync.current_frame
 
     def __init__(self, window: Window) -> None:
+        # two frames in flight: the GPU can record/draw frame N+1 while frame
+        # N is still queued for presentation
         self._MAX_FRAMES_IN_FLIGHT = 2
 
         self._window = window
@@ -63,7 +65,6 @@ class VulkanBackend(Closable):
         self._frame_sync = VulkanFrameSync(
             self._device, self._swapchain, self._MAX_FRAMES_IN_FLIGHT
         )
-        # https://github.com/StormMGamming41/vulkan-py/blob/main/examples/hello_triangle.py#L21
 
     @override
     def close(self) -> None:
@@ -166,6 +167,8 @@ class VulkanBackend(Closable):
 
     def recreate_swapchain(self) -> None:
         """Recreate swapchain resources after the renderer releases its dependents."""
+        # sync objects must go first: the render-finished semaphores are one
+        # per old swapchain image, so they cannot outlive the swapchain
         self._frame_sync.close()
         self._swapchain.close()
         size = self._window.size

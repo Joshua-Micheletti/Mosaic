@@ -45,7 +45,7 @@ def create_image(
     Create a vulkan image based on the provided settings.
 
     Args:
-        device (vk.Device): Vulkan device to use for creating the image
+        device (VulkanDevice): Vulkan device to use for creating the image
         width (int): Width of the image
         height (int): Height of the image
         tiling (int): Vulkan tiling flag for the image
@@ -132,7 +132,7 @@ def create_image_view(
     Create the image views of the texture image.
 
     Args:
-        device (VulkanDevice): Vulkan Device.
+        device (vk.Device): Vulkan device.
         texture_image (vk.VkImage): The texture image for which to create a view.
         image_format (vk.VkFormat): The format for the image view.
         image_aspect (vk.VkImageAspectFlagBits): How the image is used.
@@ -276,7 +276,8 @@ def create_texture_from_image(
         )
         usage |= vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSFER_SRC_BIT
 
-    # create the vertex buffer that is optimized for the GPU and invisible by the CPU
+    # create a host-visible staging buffer holding the CPU-side pixels; it
+    # only has to live long enough for the copy into the GPU image below
     staging_buffer, staging_memory = create_buffer(
         data_length=image.size,
         device=device,
@@ -322,6 +323,7 @@ def create_texture_from_image(
         )
         end_single_time_commands(command_buffers, device, command_pool)
 
+    # the staging buffer is no longer needed once the pixels are on the GPU
     device.device.vkDestroyBuffer(staging_buffer, None)
     device.device.vkFreeMemory(staging_memory, None)
 
@@ -340,6 +342,9 @@ def calculate_mip_levels(width: int, height: int) -> int:
         int: Maximum number of available mipmap levels.
 
     """
+    # each level halves the larger dimension, so the level count is how many
+    # times the largest side can be halved before reaching 1 pixel (plus the
+    # original level itself)
     return math.floor(math.log2(max(width, height))) + 1
 
 
@@ -363,7 +368,9 @@ def generate_mipmaps(
         mip_levels (int): Amount of mipmaps to generate
 
     """
-    # barrier to wait on the image
+    # transition level 0 (the uploaded base level) from TRANSFER_DST — what
+    # the pixel upload left it in — to TRANSFER_SRC so the blit loop can read
+    # it; this same barrier struct is then mutated as scratch for each level
     barrier = vk.VkImageMemoryBarrier2(
         srcStageMask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         dstStageMask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -424,6 +431,8 @@ def generate_mipmaps(
             ),
             dstOffsets=(
                 vk.VkOffset3D(x=0, y=0, z=0),
+                # blit extents must be at least 1x1, so clamp instead of
+                # letting the final level round down to zero
                 vk.VkOffset3D(x=max(1, mip_width // 2), y=max(1, mip_height // 2), z=1),
             ),
         )

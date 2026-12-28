@@ -83,7 +83,8 @@ class VulkanDevice(Closable):
         Args:
             candidates (list[vk.VkFormat]): List of available formats to choose from
             tiling (vk.VkImageTiling): How the tiling is set for the format
-            features (vk.VkFormatFeatureFlagBits): _description_
+            features (vk.VkFormatFeatureFlagBits): Feature flags the format must
+            support under the given tiling
 
         Raises:
             ValueError: If the tiling provided isn't in the available options
@@ -118,6 +119,7 @@ class VulkanDevice(Closable):
         raise RuntimeError(error)
 
     def _pick_physical_device(self, instance: vk.Instance, surface: vk.VkSurfaceKHR) -> None:
+        # enumerate twice: first call fills in the device count, second fills the array
         count = c_uint32(0)
         instance.vkEnumeratePhysicalDevices(byref(count), None)
         if count.value == 0:
@@ -126,6 +128,7 @@ class VulkanDevice(Closable):
         devices = (vk.VkPhysicalDevice * count.value)()
         instance.vkEnumeratePhysicalDevices(byref(count), devices)
 
+        # pick the best device that can both render and present to the surface
         best = None
         for pd in devices:
             gfx, present = self._find_queue_families(pd, instance, surface)
@@ -133,8 +136,10 @@ class VulkanDevice(Closable):
                 continue
             props = vk.VkPhysicalDeviceProperties()
             instance.vkGetPhysicalDeviceProperties(pd, props)
+            # VK_MAKE_VERSION(1, 3, 0): the engine requires Vulkan 1.3
             if props.apiVersion < ((1 << 22) | (3 << 12)):
                 continue
+            # prefer a discrete GPU over integrated ones when several qualify
             score = (
                 2
                 if props.deviceType == vk.VkPhysicalDeviceType.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
@@ -165,6 +170,8 @@ class VulkanDevice(Closable):
         print(f"Using GPU: {name} (graphics family={gfx}, present family={present})")
 
     def _create_logical_device(self, instance: vk.Instance) -> None:
+        # one VkDeviceQueueCreateInfo per *unique* family index is required by
+        # the spec; a set collapses graphics == present into a single entry
         unique_families = {self._graphics_family, self._present_family}
         priority = c_float(1.0)
         queue_infos = [
@@ -177,7 +184,7 @@ class VulkanDevice(Closable):
 
         device_extensions = [b"VK_KHR_swapchain"]
         ext_arr = (c_char_p * len(device_extensions))(*device_extensions)
-        features = vk.VkPhysicalDeviceFeatures()  # nothing extra needed yet
+        features = vk.VkPhysicalDeviceFeatures()  # extended with samplerAnisotropy below
 
         # enable vulkan 1.3 features for synchronization2 and dynamic rendering,
         # and 1.1 features for shaderDrawParameters

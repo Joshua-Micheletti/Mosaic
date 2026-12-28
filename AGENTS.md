@@ -102,8 +102,11 @@ Preserve this when touching startup or teardown.
 - Shaders are Slang (`.slang`) compiled to `.spv` by `compile-shaders`.
   Never hand-edit `.spv` files. Shader paths must be resolved via
   `PACKAGE_ROOT`/`important_directories`, never CWD-relative strings.
-- The codebase is heavily commented; keep that style. Comments explain *why*
-  at the Vulkan-spec level where the API is subtle.
+- **Readability first.** Write all code in the most humanly readable form:
+  format it so it reads easily, and comment wherever behavior is not obvious
+  from the code itself. Comments explain *why* at the Vulkan-spec level where
+  the API is subtle. Prefer clear names and straightforward structure over
+  clever one-liners; the codebase is heavily commented — keep that style.
 
 ## Working style for agents
 

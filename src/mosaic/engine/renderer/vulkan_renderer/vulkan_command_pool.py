@@ -38,7 +38,9 @@ class VulkanCommandPool(Closable):
         self._device.device.vkDestroyCommandPool(self._command_pool, None)
 
     def _create_command_pool(self, device: VulkanDevice) -> None:
-        # create the command pool for the graphics queue family
+        # create the command pool for the graphics queue family; the reset
+        # flag lets each command buffer be re-recorded on its own (the engine
+        # re-records every frame's buffer without touching the whole pool)
         create_info = vk.VkCommandPoolCreateInfo(
             flags=vk.VkCommandPoolCreateFlagBits.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
             queueFamilyIndex=device.graphics_family,

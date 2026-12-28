@@ -108,6 +108,8 @@ class ScenePass(RenderStage):
             ),
         )
 
+        # depth image: UNDEFINED -> DEPTH_ATTACHMENT_OPTIMAL; the render pass
+        # clears it, so its previous content does not matter
         transition_image_layout(
             device=self._device.device,
             command_buffer=command_buffer,
@@ -200,8 +202,7 @@ class ScenePass(RenderStage):
             None,  # pDynamicOffsets
         )
 
-        # draw the triangle (3 vertices, 1 instance, first vertex = 0, first instance = 0)
-        # self._device.device.vkCmdDraw(command_buffer, 3, 1, 0, 0)
+        # draw the scene mesh: every index of the index buffer, drawn once
         self._device.device.vkCmdDrawIndexed(
             command_buffer,
             self._gpu_mesh.index_count,  # index count
@@ -213,6 +214,7 @@ class ScenePass(RenderStage):
         # finish the rendering commands
         self._device.device.vkCmdEndRendering(command_buffer)
 
+        # hand the finished image over to the presentation engine
         transition_image_layout(
             device=self._device.device,
             command_buffer=command_buffer,
@@ -229,6 +231,8 @@ class ScenePass(RenderStage):
 
     @override
     def update(self, image_index: int) -> None:
+        # the rotation is pinned off on purpose: replace the 0 below with the
+        # perf_counter difference above to animate the model again
         elapsed_seconds = time.perf_counter() - self._start_time
         elapsed_seconds = 0
 
@@ -307,6 +311,8 @@ class ScenePass(RenderStage):
         self._device.device.vkDestroyDescriptorSetLayout(self._descriptor_set_layout, None)
 
     def _create_depth_resources(self) -> None:
+        # depth attachment matching the swapchain size, stored device-local
+        # since only the GPU ever reads it
         self._depth_format = self._device.find_supported_format(
             candidates=[
                 vk.VkFormat.VK_FORMAT_D32_SFLOAT,
@@ -329,6 +335,8 @@ class ScenePass(RenderStage):
         )
 
     def _create_descriptor_set_layout(self) -> None:
+        # the bindings must match the shader's layout declarations:
+        # binding 0 = UBO (vertex stage), binding 1 = texture+sampler (fragment stage)
         ubo_layout_binding = vk.VkDescriptorSetLayoutBinding(
             binding=0,
             descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -414,6 +422,7 @@ class ScenePass(RenderStage):
         )
 
     def _create_uniform_buffers(self) -> None:
+        # template UBO used only to learn the packed size in bytes
         sample_ubo = UniformBufferObject(
             model=glm.mat4(1.0),
             view=glm.mat4(1.0),
@@ -471,6 +480,8 @@ class ScenePass(RenderStage):
         )
 
         pool_info = vk.VkDescriptorPoolCreateInfo(
+            # allows freeing individual descriptor sets later if a pass ever
+            # needs to release them before the pool itself goes away
             flags=vk.VkDescriptorPoolCreateFlagBits.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
             maxSets=len(self._swapchain.swapchain_images),
             poolSizeCount=len(pool_size),
@@ -508,13 +519,15 @@ class ScenePass(RenderStage):
 
         self._descriptor_sets = list(descriptor_sets)
 
+        # every image gets its own UBO of the same size, so compute the byte
+        # range once instead of rebuilding a template UBO per image
+        ubo_range = len(UniformBufferObject(glm.mat4(1.0), glm.mat4(1.0), glm.mat4(1.0)).to_bytes())
+
         for i in range(len(self._swapchain.swapchain_images)):
             buffer_info = vk.VkDescriptorBufferInfo(
                 buffer=self._uniform_buffers[i],
                 offset=0,
-                range=len(
-                    UniformBufferObject(glm.mat4(1.0), glm.mat4(1.0), glm.mat4(1.0)).to_bytes()
-                ),
+                range=ubo_range,
             )
 
             image_info = vk.VkDescriptorImageInfo(

@@ -14,6 +14,8 @@ if TYPE_CHECKING:
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
     from mosaic.engine.platform.backend.vulkan.vulkan_surface import VulkanSurface
 
+# VK_SIZE_MAX: the surface reports this as currentExtent when it has no
+# defined size (e.g. a minimized window), meaning the app must choose one
 INVALID_EXTENT_SIZE = 0xFFFFFFFF
 
 
@@ -75,7 +77,6 @@ class VulkanSwapchain(Closable):
         Args:
             width (int): Width.
             height (int): Height.
-            window (_Pointer[glfw._GLFWwindow]): GLFW window pointer.
             device (VulkanDevice): Vulkan device.
             surface (VulkanSurface): Vulkan surface.
 
@@ -133,7 +134,9 @@ class VulkanSwapchain(Closable):
         else:
             extent: vk.VkExtent2D = vk.VkExtent2D(width=width, height=height)
 
-        # determine the number of images in the swapchain.
+        # determine the number of images in the swapchain: one more than the
+        # minimum gives the driver room to render the next frame while the
+        # current one is still being presented (triple buffering)
         image_count = caps.minImageCount + 1
         if caps.maxImageCount != 0 and image_count > caps.maxImageCount:
             image_count = caps.maxImageCount

@@ -45,6 +45,8 @@ class GLFWWindow(Window):
         super().__init__(title, width, height)
 
         self._pending_resize = None
+        # Vulkan only needs a surface, not an OpenGL context — asking GLFW for
+        # NO_API skips creating one we would never use
         glfw.window_hint(glfw.CLIENT_API, glfw.NO_API)
         glfw.window_hint(glfw.RESIZABLE, glfw.TRUE)
 
@@ -65,6 +67,12 @@ class GLFWWindow(Window):
 
     @override
     def handle_resize(self) -> tuple[int, int] | None:
+        """
+        Poll the newest framebuffer size and clear it.
+
+        The resize callback only records the size; the engine calls this to
+        pick it up. Returns None when nothing changed since the last poll.
+        """
         current_value = self._pending_resize
 
         self._pending_resize = None
@@ -89,6 +97,9 @@ class GLFWWindow(Window):
 
     @override
     def resize(self, width: int, height: int) -> None:
+        # resizing is driven by user interaction: the framebuffer callback
+        # records new sizes and the engine polls them via handle_resize(),
+        # so there is nothing for a programmatic resize to do here
         pass
 
     @override

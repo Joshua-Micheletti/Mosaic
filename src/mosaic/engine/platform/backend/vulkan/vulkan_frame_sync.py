@@ -61,6 +61,11 @@ class VulkanFrameSync(Closable):
             self._device.device.vkDestroyFence(fence, None)
 
     def _create_sync_objects(self, swapchain: VulkanSwapchain) -> None:
+        # per in-flight frame:
+        # - image_available semaphore: signaled by vkAcquireNextImageKHR once
+        #   the swapchain image can be rendered to
+        # - in_flight fence: signaled by the GPU when frame N's work is done;
+        #   created pre-signaled so the very first vkWaitForFences passes
         self._image_available_semaphores = []
         self._in_flight_fences = []
         semaphore_info = vk.VkSemaphoreCreateInfo()
@@ -82,6 +87,8 @@ class VulkanFrameSync(Closable):
             self._image_available_semaphores.append(image_available)
             self._in_flight_fences.append(fence)
 
+        # per swapchain image: signaled when rendering into that image is
+        # finished, waited on by the presentation engine before showing it
         self._render_finished_semaphores = []
         for _ in swapchain.swapchain_images:
             semaphore = vk.VkSemaphore()

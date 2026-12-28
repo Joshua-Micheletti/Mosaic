@@ -50,6 +50,13 @@ class VulkanRenderer(RenderDriver):
 
     @override
     def resize(self, width: int = 0, height: int = 0) -> None:
+        """
+        Rebuild everything that depends on the swapchain after a resize.
+
+        Tears the old command pool and passes down (in reverse creation
+        order), recreates the swapchain with the new extent, then builds a
+        fresh pool and pass set and re-records the command buffers.
+        """
         self._backend.wait_for_framebuffer()
         self._backend.wait_idle()
         self._command_pool.close()

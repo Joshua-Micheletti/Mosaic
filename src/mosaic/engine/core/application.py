@@ -25,5 +25,4 @@ class Application(Closable, Runnable):
     @override
     def close(self) -> None:
         """Turn off the application."""
-        # self.renderer.close()
         self.engine.close()
