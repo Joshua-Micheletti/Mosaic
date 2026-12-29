@@ -30,6 +30,13 @@ code is heavily commented. Good foundations.
 3. **Add a pipeline cache** — the pipeline is created with `VkPipelineCache(0)`;
    shader recompilation on every launch will be slow once there are more
    pipelines.
+4. **GPU-driven rendering (deferred, decided 2026-12-29)** — the eventual
+   plan is to switch to `vkCmdDrawIndexedIndirect` + `vkCmdDrawIndexedIndirectCount`
+   with a compute pass doing culling, so command buffers stay static and
+   culling happens on the GPU. Prerequisite framework first: compute shader
+   support and a camera abstraction. Do not start before those exist; the
+   simple re-record approach (see `multi-mesh-rendering.md` §7) covers
+   culling in the meantime.
 
 ## Smaller polish
 
@@ -68,8 +75,28 @@ polish — all quick-fix bugs and the pass split are done.
 
 ## Completed
 
-All on 2026-12-28, each verified with ruff + ty (+ engine launch for runtime
-changes):
+Verified with ruff + ty (+ engine launch for runtime changes); most on
+2026-12-28:
+
+- **Multi-mesh rendering (2026-12-29):** implemented per
+  `multi-mesh-rendering.md` — `ScenePass` now draws a list of entities from
+  an API-agnostic `Scene` (`renderer/assets/scene.py`) instead of one
+  hardcoded mesh. A path-keyed asset cache (`renderer/assets/cache.py`)
+  guarantees object identity and the pass deduplicates GPU uploads by
+  `id(mesh)`/`id(texture)` — entities sharing one `Mesh` share one
+  vertex/index buffer pair. UBOs/descriptor sets are now per
+  (swapchain image, entity) pair, indexed `[image][entity]`; `_record_draw`
+  is a draw loop that rebinds vertex/index buffers only when the mesh
+  changes (static `(mesh, texture)` sort order); `update()` memmoves the
+  per-entity UBOs. The scene and caches are owned by the composition layer
+  (`Engine`, which survives pass recreation and closes the texture cache
+  after the renderer) and passed to `VulkanRenderer`, which borrows it; the
+  pass no longer closes borrowed CPU assets. Demo scene: 2 entities sharing
+  1 mesh on 2 textures.
+  Verified: ruff + ty clean; launches at 1x and `--samples 4` with the
+  validation layer active, no VUIDs; log confirms "Scene: 2 entities,
+  1 unique meshes, 2 unique textures". Visual placement of the second
+  entity (scaled 0.5, offset +1 x) is for the user to eyeball.
 
 - **Quick-fix bugs:** hardcoded projection aspect (now derived from the live
   swapchain extent), CWD-relative shader paths (now resolved via

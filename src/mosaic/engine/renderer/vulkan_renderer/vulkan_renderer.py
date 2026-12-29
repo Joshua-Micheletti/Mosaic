@@ -8,25 +8,36 @@ import vulkan_py as vk
 
 from mosaic.engine.platform.backend.vulkan.vulkan_backend import DrawFrameStatus
 from mosaic.engine.renderer.render_driver import RenderDriver
+from mosaic.engine.renderer.vulkan_renderer.scene_gpu_assets import SceneGpuAssets
 from mosaic.engine.renderer.vulkan_renderer.scene_pass import ScenePass
 from mosaic.engine.renderer.vulkan_renderer.vulkan_command_pool import VulkanCommandPool
 from mosaic.engine.utils.vulkan.debug import check
 
 if TYPE_CHECKING:
     from mosaic.engine.platform.backend.vulkan.vulkan_backend import VulkanBackend
+    from mosaic.engine.renderer.assets.scene import Scene
     from mosaic.engine.renderer.vulkan_renderer.vulkan_render_stage import RenderStage
 
 
 class VulkanRenderer(RenderDriver):
     """Record configured render stages and ask the backend to present each frame."""
 
-    def __init__(self, backend: VulkanBackend) -> None:
+    def __init__(self, backend: VulkanBackend, scene: Scene) -> None:
         self._backend = backend
         self._command_pool = VulkanCommandPool(
             backend.device, len(backend.swapchain.swapchain_images)
         )
+        # the scene is borrowed from the composition layer (Engine), not
+        # built here: it is API-agnostic content data and must survive pass
+        # recreation (see multi-mesh-rendering.md §5/§6)
+        self._scene = scene
+        # the GPU uploads of the scene's meshes/textures are owned here, not
+        # by the passes: they depend only on the device, so they survive pass
+        # recreation (resize) instead of being re-uploaded, and every pass
+        # drawing the scene shares them (see SceneGpuAssets)
+        self._gpu_assets = SceneGpuAssets(scene, backend.device, self._command_pool.command_pool)
         self._passes: list[RenderStage] = [
-            ScenePass(backend.device, backend.swapchain, self._command_pool.command_pool)
+            ScenePass(backend.device, backend.swapchain, self._scene, self._gpu_assets)
         ]
         self._record_command_buffers()
 
@@ -44,18 +55,25 @@ class VulkanRenderer(RenderDriver):
     def close(self) -> None:
         """Release renderer resources while the Vulkan device is alive."""
         self._backend.wait_idle()
-        self._command_pool.close()
+        # reverse creation order: passes first (they record against the GPU
+        # assets), then the GPU asset uploads, then the command pool. The
+        # scene and its CPU-side assets are borrowed, not owned here — their
+        # owner (Engine) releases them.
         for render_stage in reversed(self._passes):
             render_stage.close()
+        self._gpu_assets.close()
+        self._command_pool.close()
 
     @override
     def resize(self, width: int = 0, height: int = 0) -> None:
         """
         Rebuild everything that depends on the swapchain after a resize.
 
-        Tears the old command pool and passes down (in reverse creation
-        order), recreates the swapchain with the new extent, then builds a
-        fresh pool and pass set and re-records the command buffers.
+        Tears the old command pool and passes down, recreates the swapchain
+        with the new extent, then builds a fresh pool and pass set and
+        re-records the command buffers. The GPU asset uploads are *not*
+        rebuilt: they depend only on the device, not the swapchain, so they
+        survive the resize untouched and the new passes draw against them.
         """
         self._backend.wait_for_framebuffer()
         self._backend.wait_idle()
@@ -68,9 +86,14 @@ class VulkanRenderer(RenderDriver):
         self._command_pool = VulkanCommandPool(
             self._backend.device, len(self._backend.swapchain.swapchain_images)
         )
+        # the same scene and GPU assets are reused: the new passes draw
+        # against the existing uploads, no re-upload
         self._passes = [
             ScenePass(
-                self._backend.device, self._backend.swapchain, self._command_pool.command_pool
+                self._backend.device,
+                self._backend.swapchain,
+                self._scene,
+                self._gpu_assets,
             )
         ]
 

@@ -4,6 +4,8 @@ A general-purpose Vulkan rendering engine written in Python, with an
 incline towards making games. Currently renders a textured, indexed model
 with dynamic rendering and per-frame uniform updates.
 
+The development of this Engine is done with the usage of AI (Qwen 4 35B).
+
 ## Features
 
 - Vulkan 1.3 dynamic rendering with synchronization2

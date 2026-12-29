@@ -1,26 +1,28 @@
-"""Vulkan pass that owns the scene assets and records its draw."""
+"""
+Vulkan pass that records the scene's draws.
+
+The scene's mesh/texture GPU uploads are *not* owned here: the renderer owns
+them (``SceneGpuAssets``) so they survive pass recreation and can be shared by
+every pass. This pass owns only the per-swapchain rendering state — pipeline,
+UBOs, descriptor sets, depth and MSAA targets.
+"""
 
 from __future__ import annotations
 
 import ctypes
 import logging
-import time
 from ctypes import byref, pointer
 from typing import TYPE_CHECKING, Any, override
 
 import vulkan_py as vk
 from pyglm import glm
 
-from mosaic.engine.renderer.assets.model import Model
-from mosaic.engine.renderer.assets.texture import Texture
 from mosaic.engine.renderer.vulkan_renderer.ubo import UniformBufferObject
 from mosaic.engine.renderer.vulkan_renderer.vulkan_mesh import (
     MESH_VERTEX_ATTRIBUTES,
     MESH_VERTEX_BINDINGS,
-    VulkanMesh,
 )
 from mosaic.engine.renderer.vulkan_renderer.vulkan_render_stage import RenderStage
-from mosaic.engine.renderer.vulkan_renderer.vulkan_texture import VulkanTexture
 from mosaic.engine.utils.path_utils import important_directories
 from mosaic.engine.utils.vulkan.debug import check
 from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
@@ -35,35 +37,34 @@ from mosaic.engine.utils.vulkan.transition_image_layout import (
 
 if TYPE_CHECKING:
     from _ctypes import Array
-    from pathlib import Path
 
     from vulkan_py.handles import VkDescriptorSet
 
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
     from mosaic.engine.platform.backend.vulkan.vulkan_swapchain import VulkanSwapchain
+    from mosaic.engine.renderer.assets.scene import Scene
+    from mosaic.engine.renderer.vulkan_renderer.scene_gpu_assets import SceneGpuAssets
+    from mosaic.engine.renderer.vulkan_renderer.vulkan_mesh import VulkanMesh
 
 logger = logging.getLogger(__name__)
 
 
 class ScenePass(RenderStage):
-    """Create the scene's Vulkan resources and record its draw."""
+    """Record the scene's draws against the renderer-owned GPU assets."""
 
     _pipeline_layout: vk.VkPipelineLayout
     _pipeline: vk.VkPipeline
     _gpu_objects: GpuObjects
     _viewport: vk.VkViewport
     _scissor: vk.VkRect2D
-    _command_pool: vk.VkCommandPool
-    _uniform_buffers: list[vk.VkBuffer]
-    _uniform_buffers_memory: list[vk.VkDeviceMemory]
-    _uniform_buffers_mapped: list[Any]
-    _start_time: float
+    _uniform_buffers: list[list[vk.VkBuffer]]
+    _uniform_buffers_memory: list[list[vk.VkDeviceMemory]]
+    _uniform_buffers_mapped: list[list[Any]]
     _descriptor_pool: vk.VkDescriptorPool
     _descriptor_set_layout: vk.VkDescriptorSetLayout
-    _model: Model
-    _texture: Texture
-    _gpu_mesh: VulkanMesh
-    _gpu_texture: VulkanTexture
+    _descriptor_sets: list[list[vk.VkDescriptorSet]]
+    _scene: Scene
+    _gpu_assets: SceneGpuAssets
     _depth_image: vk.VkImage
     _depth_image_view: vk.VkImageView
     _depth_image_memory: vk.VkDeviceMemory
@@ -77,15 +78,16 @@ class ScenePass(RenderStage):
         self,
         device: VulkanDevice,
         swapchain: VulkanSwapchain,
-        command_pool: vk.VkCommandPool,
-        model_path: Path = important_directories["models"] / "viking_room.obj",
-        texture_path: Path = important_directories["textures"] / "viking_room.png",
+        scene: Scene,
+        gpu_assets: SceneGpuAssets,
     ) -> None:
-        self._start_time = time.perf_counter()
-
         self._device = device
         self._swapchain = swapchain
-        self._command_pool = command_pool
+        # the scene definition and its GPU uploads are borrowed from the
+        # renderer and outlive this pass (they survive swapchain recreation);
+        # the pass only owns the per-swapchain rendering state built below
+        self._scene = scene
+        self._gpu_assets = gpu_assets
 
         # MSAA implementation lives in this pass: the swapchain only picks
         # and exposes the sample count (it needs it to add TRANSFER_DST to
@@ -99,12 +101,6 @@ class ScenePass(RenderStage):
         # can destroy them all in reverse registration order (the safe,
         # creation-inverse order) without a hand-written list
         self._gpu_objects = GpuObjects(device.device)
-
-        # load the CPU-side asset data, then upload it to the GPU
-        self._model = Model.from_file(model_path)
-        self._texture = Texture.from_file(texture_path)
-        self._gpu_mesh = VulkanMesh(device, command_pool, self._model.mesh)
-        self._gpu_texture = VulkanTexture(device, command_pool, self._texture)
 
         self._create_depth_resources()
         self._create_multisampled_targets()
@@ -221,16 +217,16 @@ class ScenePass(RenderStage):
 
     def _record_draw(self, command_buffer: vk.VkCommandBuffer, image_index: int) -> None:
         """
-        Bind the pass state and draw the scene mesh.
+        Bind the pass state once and record a draw for every scene entity.
 
         Shared by both record paths (single-sample and multisampled): the
-        draw commands are identical, only the attachment they render into
+        draw loop is identical, only the attachment they render into
         differs.
 
         Args:
             command_buffer (VkCommandBuffer): Command buffer being recorded.
             image_index (int): Index of the acquired swapchain image (its
-                descriptor set holds this frame's UBO).
+                descriptor sets hold this frame's UBOs).
 
         """
         # bind the graphics pipeline to the command buffer
@@ -240,49 +236,66 @@ class ScenePass(RenderStage):
             self._pipeline,
         )
 
-        vertex_buffers = (vk.VkBuffer * 1)(self._gpu_mesh.vertex_buffer)
-        offsets = (ctypes.c_uint64 * 1)(0)
-
-        self._device.device.vkCmdBindVertexBuffers(
-            command_buffer,
-            0,  # first binding
-            1,  # number of buffers
-            vertex_buffers,
-            offsets,
-        )
-
-        self._device.device.vkCmdBindIndexBuffer(
-            command_buffer, self._gpu_mesh.index_buffer, 0, vk.VkIndexType.VK_INDEX_TYPE_UINT32
-        )
-
         # set the dynamic states for the pipeline
         self._device.device.vkCmdSetViewport(command_buffer, 0, 1, pointer(self._viewport))
         self._device.device.vkCmdSetScissor(command_buffer, 0, 1, pointer(self._scissor))
 
-        descriptor_sets: Array[VkDescriptorSet] = (vk.VkDescriptorSet * 1)(
-            self._descriptor_sets[image_index]
-        )
+        # draw loop in the static (mesh, texture) sorted order: the loop
+        # only rebinds what actually changes between draws — vertex/index
+        # buffers when the mesh changes, the descriptor set every draw
+        # (each entity has its own UBO). Pipeline, viewport, scissor and
+        # the attachments were bound above and never change within the loop.
+        last_mesh: VulkanMesh | None = None
+        for entity_index in self._gpu_assets.draw_order:
+            entity = self._scene.entities[entity_index]
+            gpu_mesh = self._gpu_assets.mesh_for(entity.mesh)
 
-        self._device.device.vkCmdBindDescriptorSets(
-            command_buffer,
-            vk.VkPipelineBindPoint.VK_PIPELINE_BIND_POINT_GRAPHICS,
-            self._pipeline_layout,
-            0,  # firstSet
-            1,  # descriptorSetCount
-            descriptor_sets,
-            0,  # dynamicOffsetCount
-            None,  # pDynamicOffsets
-        )
+            # the mesh object is the dedup key, so identity comparison is
+            # enough to know whether the buffers actually changed
+            if gpu_mesh is not last_mesh:
+                vertex_buffers = (vk.VkBuffer * 1)(gpu_mesh.vertex_buffer)
+                offsets = (ctypes.c_uint64 * 1)(0)
 
-        # draw the scene mesh: every index of the index buffer, drawn once
-        self._device.device.vkCmdDrawIndexed(
-            command_buffer,
-            self._gpu_mesh.index_count,  # index count
-            1,  # instance count
-            0,  # first index
-            0,  # vertex offset
-            0,  # first instance
-        )
+                self._device.device.vkCmdBindVertexBuffers(
+                    command_buffer,
+                    0,  # first binding
+                    1,  # number of buffers
+                    vertex_buffers,
+                    offsets,
+                )
+
+                self._device.device.vkCmdBindIndexBuffer(
+                    command_buffer,
+                    gpu_mesh.index_buffer,
+                    0,
+                    vk.VkIndexType.VK_INDEX_TYPE_UINT32,
+                )
+                last_mesh = gpu_mesh
+
+            descriptor_sets: Array[VkDescriptorSet] = (vk.VkDescriptorSet * 1)(
+                self._descriptor_sets[image_index][entity_index]
+            )
+
+            self._device.device.vkCmdBindDescriptorSets(
+                command_buffer,
+                vk.VkPipelineBindPoint.VK_PIPELINE_BIND_POINT_GRAPHICS,
+                self._pipeline_layout,
+                0,  # firstSet
+                1,  # descriptorSetCount
+                descriptor_sets,
+                0,  # dynamicOffsetCount
+                None,  # pDynamicOffsets
+            )
+
+            # draw this entity's mesh: every index of the index buffer, once
+            self._device.device.vkCmdDrawIndexed(
+                command_buffer,
+                gpu_mesh.index_count,  # index count
+                1,  # instance count
+                0,  # first index
+                0,  # vertex offset
+                0,  # first instance
+            )
 
     def _record_multisampled(self, command_buffer: vk.VkCommandBuffer, image_index: int) -> None:
         """
@@ -431,36 +444,35 @@ class ScenePass(RenderStage):
 
     @override
     def update(self, image_index: int) -> None:
-        # the rotation is pinned off on purpose: replace the 0 below with the
-        # perf_counter difference above to animate the model again
-        elapsed_seconds = time.perf_counter() - self._start_time
-        elapsed_seconds = 0
-
-        ubo = UniformBufferObject(
-            model=glm.rotate(
-                glm.mat4(1.0), elapsed_seconds * glm.radians(90.0), glm.vec3(0.0, 0.0, 1.0)
-            ),
-            view=glm.lookAt(
-                glm.vec3(2.0, 2.0, 2.0),
-                glm.vec3(0.0, 0.0, 0.0),
-                glm.vec3(0.0, 0.0, 1.0),
-            ),
-            proj=glm.perspectiveRH_ZO(
-                glm.radians(45.0),
-                # Use the live swapchain extent so the projection matches the
-                # viewport on every resize (hardcoding 1280/720 distorts the
-                # image whenever the window is not at that aspect ratio).
-                self._swapchain.swapchain_extent.width / self._swapchain.swapchain_extent.height,
-                0.1,
-                10.0,
-            ),
+        # view/proj depend only on the swapchain extent — compute them once
+        # per call, not per entity. Model matrices come from the scene
+        # entities (static transforms for now; animation writes entity.model
+        # per frame later).
+        view = glm.lookAt(
+            glm.vec3(2.0, 2.0, 2.0),
+            glm.vec3(0.0, 0.0, 0.0),
+            glm.vec3(0.0, 0.0, 1.0),
+        )
+        proj = glm.perspectiveRH_ZO(
+            glm.radians(45.0),
+            # Use the live swapchain extent so the projection matches the
+            # viewport on every resize (hardcoding 1280/720 distorts the
+            # image whenever the window is not at that aspect ratio).
+            self._swapchain.swapchain_extent.width / self._swapchain.swapchain_extent.height,
+            0.1,
+            10.0,
         )
 
-        packed_ubo = ubo.to_bytes()
-
         # The backend hands us the acquired swapchain image index (not a frame
-        # counter), and per-image UBOs/descriptor sets are indexed to match.
-        ctypes.memmove(self._uniform_buffers_mapped[image_index], packed_ubo, len(packed_ubo))
+        # counter); UBOs and descriptor sets are indexed
+        # [image_index][entity_index] to match.
+        for entity_index, entity in enumerate(self._scene.entities):
+            packed_ubo = UniformBufferObject(model=entity.model, view=view, proj=proj).to_bytes()
+            ctypes.memmove(
+                self._uniform_buffers_mapped[image_index][entity_index],
+                packed_ubo,
+                len(packed_ubo),
+            )
 
     @override
     def resize(self, width: int = 0, height: int = 0) -> None:
@@ -495,13 +507,13 @@ class ScenePass(RenderStage):
 
     @override
     def close(self) -> None:
-        """Release resources owned by this pass."""
-        # child objects own their own GPU handles and release them first, so
-        # nothing they own outlives the pipeline that draws them
-        self._gpu_mesh.close()
-        self._gpu_texture.close()
-        self._texture.close()
+        """
+        Release the resources owned by this pass.
 
+        The scene's GPU assets are *borrowed* from the renderer (which owns
+        them via ``SceneGpuAssets`` and outlives this pass) — they are not
+        closed here. Only the per-swapchain state this pass allocated is.
+        """
         # everything this pass allocated directly is destroyed in reverse
         # registration order by the bag
         self._gpu_objects.close()
@@ -553,7 +565,7 @@ class ScenePass(RenderStage):
         if not self._multisampled:
             return
 
-        logger.info("MSAA: rendering with %d samples per pixel", int(self._sample_count))
+        #logger.info("MSAA: rendering with %d samples per pixel", int(self._sample_count))
 
         for _ in self._swapchain.swapchain_images:
             # device-local: only the GPU ever reads or writes these targets.
@@ -693,45 +705,57 @@ class ScenePass(RenderStage):
 
         size = len(sample_ubo.to_bytes())
 
+        # one UBO per (swapchain image, entity) pair, indexed
+        # [image_index][entity_index] everywhere — the descriptor sets use
+        # the same convention so the record and update paths agree
         self._uniform_buffers = []
         self._uniform_buffers_memory = []
         self._uniform_buffers_mapped = []
 
         for _ in range(len(self._swapchain.swapchain_images)):
-            (buffer, buffer_memory) = create_buffer(
-                data_length=size,
-                device=self._device,
-                usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                properties=(
-                    vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                    | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                ),
-            )
+            image_buffers: list[vk.VkBuffer] = []
+            image_memory: list[vk.VkDeviceMemory] = []
+            image_mapped: list[Any] = []
 
-            # mapping the memory before hand to not have to do it each cycle
-            mapped = ctypes.c_void_p()
+            for _ in range(len(self._scene.entities)):
+                (buffer, buffer_memory) = create_buffer(
+                    data_length=size,
+                    device=self._device,
+                    usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                    properties=(
+                        vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                        | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                    ),
+                )
 
-            check(
-                result=self._device.device.vkMapMemory(
-                    buffer_memory,
-                    0,
-                    size,
-                    0,
-                    ctypes.byref(mapped),
-                ),
-                op="vkMapMemory",
-            )
+                # mapping the memory before hand to not have to do it each cycle
+                mapped = ctypes.c_void_p()
 
-            self._uniform_buffers.append(buffer)
-            self._uniform_buffers_memory.append(buffer_memory)
-            self._uniform_buffers_mapped.append(mapped)
+                check(
+                    result=self._device.device.vkMapMemory(
+                        buffer_memory,
+                        0,
+                        size,
+                        0,
+                        ctypes.byref(mapped),
+                    ),
+                    op="vkMapMemory",
+                )
 
-            # register the UBO with the bag; the memory entry unmaps before
-            # freeing, since mapped memory must not be freed while mapped
-            self._gpu_objects.add(
-                buffer, lambda handle: self._device.device.vkDestroyBuffer(handle, None)
-            )
-            self._gpu_objects.add(buffer_memory, self._unmap_and_free_memory)
+                image_buffers.append(buffer)
+                image_memory.append(buffer_memory)
+                image_mapped.append(mapped)
+
+                # register the UBO with the bag; the memory entry unmaps before
+                # freeing, since mapped memory must not be freed while mapped
+                self._gpu_objects.add(
+                    buffer, lambda handle: self._device.device.vkDestroyBuffer(handle, None)
+                )
+                self._gpu_objects.add(buffer_memory, self._unmap_and_free_memory)
+
+            self._uniform_buffers.append(image_buffers)
+            self._uniform_buffers_memory.append(image_memory)
+            self._uniform_buffers_mapped.append(image_mapped)
 
     def _unmap_and_free_memory(self, memory: vk.VkDeviceMemory) -> None:
         """Unmap mapped memory, then release it (the order Vulkan requires)."""
@@ -739,14 +763,17 @@ class ScenePass(RenderStage):
         self._device.device.vkFreeMemory(memory, None)
 
     def _create_descriptor_pool(self) -> None:
+        # one UBO + one texture sampler per (swapchain image, entity) pair
+        set_count = len(self._swapchain.swapchain_images) * len(self._scene.entities)
+
         uniform_buffer_pool_size = vk.VkDescriptorPoolSize(
             type=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            descriptorCount=len(self._swapchain.swapchain_images),
+            descriptorCount=set_count,
         )
 
         texture_sampler_pool_size = vk.VkDescriptorPoolSize(
             type=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            descriptorCount=len(self._swapchain.swapchain_images),
+            descriptorCount=set_count,
         )
 
         pool_size = (vk.VkDescriptorPoolSize * 2)(
@@ -757,7 +784,7 @@ class ScenePass(RenderStage):
             # allows freeing individual descriptor sets later if a pass ever
             # needs to release them before the pool itself goes away
             flags=vk.VkDescriptorPoolCreateFlagBits.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-            maxSets=len(self._swapchain.swapchain_images),
+            maxSets=set_count,
             poolSizeCount=len(pool_size),
             pPoolSizes=pool_size,
         )
@@ -777,68 +804,79 @@ class ScenePass(RenderStage):
         )
 
     def _create_descriptor_sets(self) -> None:
-        layouts: Array[vk.VkDescriptorSetLayout] = (
-            vk.VkDescriptorSetLayout * len(self._swapchain.swapchain_images)
-        )(*([self._descriptor_set_layout] * len(self._swapchain.swapchain_images)))
+        image_count = len(self._swapchain.swapchain_images)
+        entity_count = len(self._scene.entities)
+        set_count = image_count * entity_count
+
+        layouts: Array[vk.VkDescriptorSetLayout] = (vk.VkDescriptorSetLayout * set_count)(
+            *([self._descriptor_set_layout] * set_count)
+        )
 
         alloc_info = vk.VkDescriptorSetAllocateInfo(
             descriptorPool=self._descriptor_pool,
-            descriptorSetCount=len(self._swapchain.swapchain_images),
+            descriptorSetCount=set_count,
             pSetLayouts=layouts,
         )
 
-        descriptor_sets: Array[vk.VkDescriptorSet] = (
-            vk.VkDescriptorSet * len(self._swapchain.swapchain_images)
-        )()
+        descriptor_sets: Array[vk.VkDescriptorSet] = (vk.VkDescriptorSet * set_count)()
         check(
             result=self._device.device.vkAllocateDescriptorSets(alloc_info, descriptor_sets),
             op="vkAllocateDescriptorSets",
         )
 
-        self._descriptor_sets = list(descriptor_sets)
+        # index convention: [image_index][entity_index] — matches the UBO
+        # arrays so the record and update paths agree
+        self._descriptor_sets = [
+            list(descriptor_sets[image * entity_count : (image + 1) * entity_count])
+            for image in range(image_count)
+        ]
 
-        # every image gets its own UBO of the same size, so compute the byte
-        # range once instead of rebuilding a template UBO per image
+        # every set gets its own UBO of the same size, so compute the byte
+        # range once instead of rebuilding a template UBO per set
         ubo_range = len(UniformBufferObject(glm.mat4(1.0), glm.mat4(1.0), glm.mat4(1.0)).to_bytes())
 
-        for i in range(len(self._swapchain.swapchain_images)):
-            buffer_info = vk.VkDescriptorBufferInfo(
-                buffer=self._uniform_buffers[i],
-                offset=0,
-                range=ubo_range,
-            )
+        for image_index in range(image_count):
+            for entity_index, entity in enumerate(self._scene.entities):
+                buffer_info = vk.VkDescriptorBufferInfo(
+                    buffer=self._uniform_buffers[image_index][entity_index],
+                    offset=0,
+                    range=ubo_range,
+                )
 
-            image_info = vk.VkDescriptorImageInfo(
-                sampler=self._gpu_texture.sampler,
-                imageView=self._gpu_texture.image_view,
-                imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            )
+                # the texture write is static: set once here, only the UBO
+                # contents change per frame
+                gpu_texture = self._gpu_assets.texture_for(entity.texture)
+                image_info = vk.VkDescriptorImageInfo(
+                    sampler=gpu_texture.sampler,
+                    imageView=gpu_texture.image_view,
+                    imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                )
 
-            buffer_descriptor_write = vk.VkWriteDescriptorSet(
-                dstSet=self._descriptor_sets[i],
-                dstBinding=0,
-                dstArrayElement=0,
-                descriptorCount=1,
-                descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                pBufferInfo=pointer(buffer_info),
-            )
+                buffer_descriptor_write = vk.VkWriteDescriptorSet(
+                    dstSet=self._descriptor_sets[image_index][entity_index],
+                    dstBinding=0,
+                    dstArrayElement=0,
+                    descriptorCount=1,
+                    descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                    pBufferInfo=pointer(buffer_info),
+                )
 
-            image_descriptor_write = vk.VkWriteDescriptorSet(
-                dstSet=self._descriptor_sets[i],
-                dstBinding=1,
-                dstArrayElement=0,
-                descriptorCount=1,
-                descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                pImageInfo=pointer(image_info),
-            )
+                image_descriptor_write = vk.VkWriteDescriptorSet(
+                    dstSet=self._descriptor_sets[image_index][entity_index],
+                    dstBinding=1,
+                    dstArrayElement=0,
+                    descriptorCount=1,
+                    descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    pImageInfo=pointer(image_info),
+                )
 
-            descriptor_writes = (vk.VkWriteDescriptorSet * 2)(
-                buffer_descriptor_write, image_descriptor_write
-            )
+                descriptor_writes = (vk.VkWriteDescriptorSet * 2)(
+                    buffer_descriptor_write, image_descriptor_write
+                )
 
-            self._device.device.vkUpdateDescriptorSets(
-                len(descriptor_writes),
-                descriptor_writes,
-                0,
-                None,
-            )
+                self._device.device.vkUpdateDescriptorSets(
+                    len(descriptor_writes),
+                    descriptor_writes,
+                    0,
+                    None,
+                )
