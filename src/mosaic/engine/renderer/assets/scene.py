@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from mosaic.engine.renderer.assets.texture import Texture
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, init=False)
 class SceneEntity:
     """
     One drawable in the scene: geometry + material + transform.
@@ -23,15 +23,51 @@ class SceneEntity:
     (`assets/cache.py`) guarantees that the same file loaded twice yields
     the same object, which is what makes that work.
 
-    `model` is the *final* world matrix. A transform hierarchy can be added
-    later by giving entities a parent and composing the final matrix at
-    update time; the render path only consumes `model`, so nothing
+    `model` is the *final* world matrix. Assigning to it marks the entity
+    dirty (`model_dirty`), so the render path rewrites only that entity's
+    model UBO instead of every entity's every frame (see `ScenePass.update`)
+    — the flag is push-based on purpose: comparing 10k matrices per frame
+    would cost more than the UBO packing it avoids. A transform hierarchy
+    can be added later by giving entities a parent and composing the final
+    matrix at update time; the render path only consumes `model`, so nothing
     downstream changes.
     """
 
     mesh: Mesh
     texture: Texture
-    model: glm.mat4
+    _model: glm.mat4
+    _model_dirty: bool
+
+    def __init__(self, mesh: Mesh, texture: Texture, model: glm.mat4) -> None:
+        # hand-written __init__ (the dataclass can't generate one around the
+        # `model` property below) — `model=` stays the constructor keyword
+        self.mesh = mesh
+        self.texture = texture
+        self._model = model
+        # start dirty: this entity's model UBO has never been written yet
+        self._model_dirty = True
+
+    @property
+    def model(self) -> glm.mat4:
+        """The final world matrix."""
+        return self._model
+
+    @model.setter
+    def model(self, value: glm.mat4) -> None:
+        self._model = value
+        # any assignment marks the entity for a UBO rewrite — animation code
+        # just assigns and forgets about the dirty bookkeeping
+        self._model_dirty = True
+
+    @property
+    def model_dirty(self) -> bool:
+        """True when `model` was assigned since the last UBO rewrite."""
+        return self._model_dirty
+
+    @model_dirty.setter
+    def model_dirty(self, value: bool) -> None:
+        # the render path clears the flag after rewriting the UBO
+        self._model_dirty = value
 
 
 class Scene:

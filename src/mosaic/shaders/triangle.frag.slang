@@ -4,7 +4,8 @@ struct VertexOutput {
     float2 uv;
 };
 
-[[vk::binding(1, 0)]]
+// binding 2: texture + sampler (bindings 0/1 are the model/camera UBOs)
+[[vk::binding(2, 0)]]
 Sampler2D texture;
 
 

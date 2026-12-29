@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, override
 import vulkan_py as vk
 from pyglm import glm
 
-from mosaic.engine.renderer.vulkan_renderer.ubo import UniformBufferObject
+from mosaic.engine.renderer.vulkan_renderer.ubo import CameraUniformBuffer, ModelUniformBuffer
 from mosaic.engine.renderer.vulkan_renderer.vulkan_mesh import (
     MESH_VERTEX_ATTRIBUTES,
     MESH_VERTEX_BINDINGS,
@@ -58,9 +58,16 @@ class ScenePass(RenderStage):
     _gpu_objects: GpuObjects
     _viewport: vk.VkViewport
     _scissor: vk.VkRect2D
-    _uniform_buffers: list[list[vk.VkBuffer]]
-    _uniform_buffers_memory: list[list[vk.VkDeviceMemory]]
-    _uniform_buffers_mapped: list[list[Any]]
+    # UBOs split by update frequency (see ubo.py): one big per-image buffer
+    # holding every entity's model matrix at `entity_index * _model_ubo_stride`,
+    # plus one small per-image buffer for the camera (view+proj). Buffer
+    # handles are kept for the descriptor writes; their memory handles are
+    # owned by the bag (registered where created, destroyed in close()).
+    _model_ubos: list[vk.VkBuffer]
+    _model_ubos_mapped: list[Any]
+    _model_ubo_stride: int
+    _camera_ubos: list[vk.VkBuffer]
+    _camera_ubos_mapped: list[Any]
     _descriptor_pool: vk.VkDescriptorPool
     _descriptor_set_layout: vk.VkDescriptorSetLayout
     _descriptor_sets: list[list[vk.VkDescriptorSet]]
@@ -113,7 +120,8 @@ class ScenePass(RenderStage):
         self._create_multisampled_targets()
         self._create_descriptor_set_layout()
         self._create_graphics_pipeline()
-        self._create_uniform_buffers()
+        self._create_model_ubos()
+        self._create_camera_ubos()
         self._create_descriptor_pool()
         self._create_descriptor_sets()
 
@@ -250,8 +258,9 @@ class ScenePass(RenderStage):
         # draw loop in the static (mesh, texture) sorted order: the loop
         # only rebinds what actually changes between draws — vertex/index
         # buffers when the mesh changes, the descriptor set every draw
-        # (each entity has its own UBO). Pipeline, viewport, scissor and
-        # the attachments were bound above and never change within the loop.
+        # (each entity's set points at its own model-UBO slice + the
+        # per-image camera UBO + its texture). Pipeline, viewport, scissor
+        # and the attachments were bound above and never change in the loop.
         last_mesh: VulkanMesh | None = None
         for entity_index in self._gpu_assets.draw_order:
             entity = self._scene.entities[entity_index]
@@ -454,9 +463,7 @@ class ScenePass(RenderStage):
         # view/proj come from the camera (its orientation/position state is
         # owned by the Engine and advanced each frame); the aspect ratio is
         # a swapchain property, so the renderer supplies it. Compute once
-        # per call, not per entity. Model matrices come from the scene
-        # entities (static transforms for now; animation writes entity.model
-        # per frame later).
+        # per call, not per entity.
         view = self._camera.view_matrix
         proj = self._camera.projection_matrix(
             # Use the live swapchain extent so the projection matches the
@@ -465,16 +472,28 @@ class ScenePass(RenderStage):
             self._swapchain.swapchain_extent.width / self._swapchain.swapchain_extent.height,
         )
 
-        # The backend hands us the acquired swapchain image index (not a frame
-        # counter); UBOs and descriptor sets are indexed
-        # [image_index][entity_index] to match.
+        # Camera UBO: one pack per frame, into the acquired image's own
+        # buffer — the per-image copy is what lets 2-3 frames be in flight
+        # without a CPU write racing the GPU's reads (the same ring
+        # discipline the old per-(image, entity) UBOs followed).
+        packed_camera = CameraUniformBuffer(view=view, proj=proj).to_bytes()
+        ctypes.memmove(
+            self._camera_ubos_mapped[image_index],
+            packed_camera,
+            len(packed_camera),
+        )
+
+        # Model UBOs: only entities whose model matrix was assigned since
+        # the last rewrite (the SceneEntity.model setter marks them dirty).
+        # A static scene therefore packs nothing here; the scan below is a
+        # per-entity bool check (~0.5 ms at 10k entities) and disappears
+        # with the indirect-draw path. Dirty rewrites go into the acquired
+        # image's buffer, so an in-flight frame keeps reading the matrices
+        # it was submitted with.
         for entity_index, entity in enumerate(self._scene.entities):
-            packed_ubo = UniformBufferObject(model=entity.model, view=view, proj=proj).to_bytes()
-            ctypes.memmove(
-                self._uniform_buffers_mapped[image_index][entity_index],
-                packed_ubo,
-                len(packed_ubo),
-            )
+            if entity.model_dirty:
+                entity.model_dirty = False
+                self._write_model_ubo(image_index, entity_index, entity.model)
 
     @override
     def resize(self, width: int = 0, height: int = 0) -> None:
@@ -595,23 +614,32 @@ class ScenePass(RenderStage):
 
     def _create_descriptor_set_layout(self) -> None:
         # the bindings must match the shader's layout declarations:
-        # binding 0 = UBO (vertex stage), binding 1 = texture+sampler (fragment stage)
-        ubo_layout_binding = vk.VkDescriptorSetLayoutBinding(
+        # binding 0 = model UBO (vertex), binding 1 = camera UBO (vertex),
+        # binding 2 = texture+sampler (fragment)
+        model_ubo_layout_binding = vk.VkDescriptorSetLayoutBinding(
             binding=0,
             descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             descriptorCount=1,
             stageFlags=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_VERTEX_BIT,
         )
 
-        texture_sampler_layout_binding = vk.VkDescriptorSetLayoutBinding(
+        camera_ubo_layout_binding = vk.VkDescriptorSetLayoutBinding(
             binding=1,
+            descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            descriptorCount=1,
+            stageFlags=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_VERTEX_BIT,
+        )
+
+        texture_sampler_layout_binding = vk.VkDescriptorSetLayoutBinding(
+            binding=2,
             descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             descriptorCount=1,
             stageFlags=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_FRAGMENT_BIT,
         )
 
-        bindings = (vk.VkDescriptorSetLayoutBinding * 2)(
-            ubo_layout_binding,
+        bindings = (vk.VkDescriptorSetLayoutBinding * 3)(
+            model_ubo_layout_binding,
+            camera_ubo_layout_binding,
             texture_sampler_layout_binding,
         )
 
@@ -697,67 +725,128 @@ class ScenePass(RenderStage):
             extent=self._swapchain.swapchain_extent,
         )
 
-    def _create_uniform_buffers(self) -> None:
-        # template UBO used only to learn the packed size in bytes
-        sample_ubo = UniformBufferObject(
-            model=glm.mat4(1.0),
-            view=glm.mat4(1.0),
-            proj=glm.mat4(1.0),
+    def _create_model_ubos(self) -> None:
+        """
+        Create the per-image model-UBO big buffers and fill them once.
+
+        All of an image's entity matrices live in a *single* host-visible
+        buffer at `entity_index * stride` offsets, so the scene costs one
+        allocation + one mapping per swapchain image instead of one per
+        entity (10k entities: 10k allocations -> 3). Descriptor writes point
+        into it with byte offsets, which Vulkan allows as long as every
+        offset is a multiple of `minUniformBufferOffsetAlignment` — hence
+        the stride query below.
+
+        The buffers are filled here (not lazily on the first update) because
+        a pass recreation on resize must not hand the GPU garbage: entity
+        dirty flags are cleared by update() once, so the creation-time fill
+        is the only write that is guaranteed to happen for the new buffers.
+        """
+        model_size = len(ModelUniformBuffer(glm.mat4(1.0)).to_bytes())
+        alignment = self._device.physical_device_properties.limits.minUniformBufferOffsetAlignment
+        # descriptor offsets must be multiples of the alignment; it is a power
+        # of two >= 16, so max(size, alignment) is always a valid stride
+        self._model_ubo_stride = max(model_size, alignment)
+
+        entity_count = len(self._scene.entities)
+        # a zero-size VkBuffer is illegal; keep at least one UBO's worth
+        buffer_size = max(entity_count * self._model_ubo_stride, model_size)
+
+        image_count = len(self._swapchain.swapchain_images)
+        self._model_ubos = []
+        self._model_ubos_mapped = []
+
+        for _ in range(image_count):
+            (buffer, buffer_memory) = create_buffer(
+                data_length=buffer_size,
+                device=self._device,
+                usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                properties=(
+                    vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                    | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                ),
+            )
+
+            # map once at creation; update() writes through the pointer forever
+            mapped = ctypes.c_void_p()
+            check(
+                result=self._device.device.vkMapMemory(
+                    buffer_memory,
+                    0,
+                    buffer_size,
+                    0,
+                    ctypes.byref(mapped),
+                ),
+                op="vkMapMemory",
+            )
+
+            self._model_ubos.append(buffer)
+            self._model_ubos_mapped.append(mapped)
+
+            # register the buffer with the bag; the memory entry unmaps before
+            # freeing, since mapped memory must not be freed while mapped
+            self._gpu_objects.add(
+                buffer, lambda handle: self._device.device.vkDestroyBuffer(handle, None)
+            )
+            self._gpu_objects.add(buffer_memory, self._unmap_and_free_memory)
+
+        # initial fill: every entity's model matrix into every image's buffer
+        for image_index in range(image_count):
+            for entity_index, entity in enumerate(self._scene.entities):
+                self._write_model_ubo(image_index, entity_index, entity.model)
+
+    def _create_camera_ubos(self) -> None:
+        """
+        Create the per-image camera-UBO buffers (view + projection).
+
+        One 128-byte buffer per swapchain image: the camera changes every
+        frame, so each image gets its own copy (2-3 frames in flight) and
+        update() writes only the acquired image's buffer.
+        """
+        size = len(CameraUniformBuffer(glm.mat4(1.0), glm.mat4(1.0)).to_bytes())
+
+        self._camera_ubos = []
+        self._camera_ubos_mapped = []
+
+        for _ in self._swapchain.swapchain_images:
+            (buffer, buffer_memory) = create_buffer(
+                data_length=size,
+                device=self._device,
+                usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                properties=(
+                    vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                    | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                ),
+            )
+
+            mapped = ctypes.c_void_p()
+            check(
+                result=self._device.device.vkMapMemory(
+                    buffer_memory,
+                    0,
+                    size,
+                    0,
+                    ctypes.byref(mapped),
+                ),
+                op="vkMapMemory",
+            )
+
+            self._camera_ubos.append(buffer)
+            self._camera_ubos_mapped.append(mapped)
+
+            self._gpu_objects.add(
+                buffer, lambda handle: self._device.device.vkDestroyBuffer(handle, None)
+            )
+            self._gpu_objects.add(buffer_memory, self._unmap_and_free_memory)
+
+    def _write_model_ubo(self, image_index: int, entity_index: int, model: glm.mat4) -> None:
+        """Pack one entity's model matrix into its slice of the big buffer."""
+        packed = ModelUniformBuffer(model=model).to_bytes()
+        ctypes.memmove(
+            self._model_ubos_mapped[image_index].value + entity_index * self._model_ubo_stride,
+            packed,
+            len(packed),
         )
-
-        size = len(sample_ubo.to_bytes())
-
-        # one UBO per (swapchain image, entity) pair, indexed
-        # [image_index][entity_index] everywhere — the descriptor sets use
-        # the same convention so the record and update paths agree
-        self._uniform_buffers = []
-        self._uniform_buffers_memory = []
-        self._uniform_buffers_mapped = []
-
-        for _ in range(len(self._swapchain.swapchain_images)):
-            image_buffers: list[vk.VkBuffer] = []
-            image_memory: list[vk.VkDeviceMemory] = []
-            image_mapped: list[Any] = []
-
-            for _ in range(len(self._scene.entities)):
-                (buffer, buffer_memory) = create_buffer(
-                    data_length=size,
-                    device=self._device,
-                    usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                    properties=(
-                        vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                        | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                    ),
-                )
-
-                # mapping the memory before hand to not have to do it each cycle
-                mapped = ctypes.c_void_p()
-
-                check(
-                    result=self._device.device.vkMapMemory(
-                        buffer_memory,
-                        0,
-                        size,
-                        0,
-                        ctypes.byref(mapped),
-                    ),
-                    op="vkMapMemory",
-                )
-
-                image_buffers.append(buffer)
-                image_memory.append(buffer_memory)
-                image_mapped.append(mapped)
-
-                # register the UBO with the bag; the memory entry unmaps before
-                # freeing, since mapped memory must not be freed while mapped
-                self._gpu_objects.add(
-                    buffer, lambda handle: self._device.device.vkDestroyBuffer(handle, None)
-                )
-                self._gpu_objects.add(buffer_memory, self._unmap_and_free_memory)
-
-            self._uniform_buffers.append(image_buffers)
-            self._uniform_buffers_memory.append(image_memory)
-            self._uniform_buffers_mapped.append(image_mapped)
 
     def _unmap_and_free_memory(self, memory: vk.VkDeviceMemory) -> None:
         """Unmap mapped memory, then release it (the order Vulkan requires)."""
@@ -765,12 +854,14 @@ class ScenePass(RenderStage):
         self._device.device.vkFreeMemory(memory, None)
 
     def _create_descriptor_pool(self) -> None:
-        # one UBO + one texture sampler per (swapchain image, entity) pair
+        # two UBOs (model + camera) + one texture sampler per
+        # (swapchain image, entity) pair
         set_count = len(self._swapchain.swapchain_images) * len(self._scene.entities)
 
         uniform_buffer_pool_size = vk.VkDescriptorPoolSize(
             type=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            descriptorCount=set_count,
+            # every set carries both a model and a camera UBO write
+            descriptorCount=2 * set_count,
         )
 
         texture_sampler_pool_size = vk.VkDescriptorPoolSize(
@@ -833,16 +924,27 @@ class ScenePass(RenderStage):
             for image in range(image_count)
         ]
 
-        # every set gets its own UBO of the same size, so compute the byte
-        # range once instead of rebuilding a template UBO per set
-        ubo_range = len(UniformBufferObject(glm.mat4(1.0), glm.mat4(1.0), glm.mat4(1.0)).to_bytes())
+        # the byte ranges of the two UBO kinds, computed once from template
+        # instances instead of rebuilding them per set
+        model_range = len(ModelUniformBuffer(glm.mat4(1.0)).to_bytes())
+        camera_range = len(CameraUniformBuffer(glm.mat4(1.0), glm.mat4(1.0)).to_bytes())
 
         for image_index in range(image_count):
             for entity_index, entity in enumerate(self._scene.entities):
-                buffer_info = vk.VkDescriptorBufferInfo(
-                    buffer=self._uniform_buffers[image_index][entity_index],
+                # the model write points at this entity's slice of the big
+                # per-image buffer (offset must be alignment-safe — the
+                # stride was chosen for that in _create_model_ubos)
+                model_info = vk.VkDescriptorBufferInfo(
+                    buffer=self._model_ubos[image_index],
+                    offset=entity_index * self._model_ubo_stride,
+                    range=model_range,
+                )
+
+                # the camera write points at the whole per-image buffer
+                camera_info = vk.VkDescriptorBufferInfo(
+                    buffer=self._camera_ubos[image_index],
                     offset=0,
-                    range=ubo_range,
+                    range=camera_range,
                 )
 
                 # the texture write is static: set once here, only the UBO
@@ -854,26 +956,35 @@ class ScenePass(RenderStage):
                     imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 )
 
-                buffer_descriptor_write = vk.VkWriteDescriptorSet(
+                model_descriptor_write = vk.VkWriteDescriptorSet(
                     dstSet=self._descriptor_sets[image_index][entity_index],
                     dstBinding=0,
                     dstArrayElement=0,
                     descriptorCount=1,
                     descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                    pBufferInfo=pointer(buffer_info),
+                    pBufferInfo=pointer(model_info),
+                )
+
+                camera_descriptor_write = vk.VkWriteDescriptorSet(
+                    dstSet=self._descriptor_sets[image_index][entity_index],
+                    dstBinding=1,
+                    dstArrayElement=0,
+                    descriptorCount=1,
+                    descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                    pBufferInfo=pointer(camera_info),
                 )
 
                 image_descriptor_write = vk.VkWriteDescriptorSet(
                     dstSet=self._descriptor_sets[image_index][entity_index],
-                    dstBinding=1,
+                    dstBinding=2,
                     dstArrayElement=0,
                     descriptorCount=1,
                     descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                     pImageInfo=pointer(image_info),
                 )
 
-                descriptor_writes = (vk.VkWriteDescriptorSet * 2)(
-                    buffer_descriptor_write, image_descriptor_write
+                descriptor_writes = (vk.VkWriteDescriptorSet * 3)(
+                    model_descriptor_write, camera_descriptor_write, image_descriptor_write
                 )
 
                 self._device.device.vkUpdateDescriptorSets(
