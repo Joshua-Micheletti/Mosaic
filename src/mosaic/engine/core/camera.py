@@ -74,7 +74,7 @@ class Camera:
         self.move_speed = 3.0  # world units per second while walking
         self.fov_degrees = 45.0
         self.near = 0.1
-        self.far = 200.0
+        self.far = 1000.0
 
     @property
     def yaw(self) -> float:

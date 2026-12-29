@@ -148,11 +148,42 @@ class Scene:
     """
 
     _entities: list[SceneEntity]
+    # transient render channel for the numpy-batched TRS path (see
+    # DemoScene.update / core/demo_scene.py): one blob holding every
+    # entity's model matrix (column-major, 64 bytes each), published by
+    # the scene's animation each frame and consumed by ScenePass.update.
+    # Opaque bytes on purpose — this module stays numpy-free — and None
+    # means "no batch this frame; fall back to the per-entity state".
+    _batch_models: bytes | None
 
     def __init__(self, entities: list[SceneEntity]) -> None:
         self._entities = entities
+        self._batch_models = None
 
     @property
     def entities(self) -> list[SceneEntity]:
         """The scene's entities, in scene order."""
         return self._entities
+
+    def set_batch_models(self, blob: bytes) -> None:
+        """
+        Publish this frame's batch model matrices for the render path.
+
+        Transient: the blob replaces every entity's model UBO data at the
+        next update(). Per-entity TRS state is left untouched (and stale)
+        while this channel is active — the demo scene's batch composition
+        (DemoScene.update) is the only animation source for it.
+        """
+        self._batch_models = blob
+
+    def take_batch_models(self) -> bytes | None:
+        """
+        Consume this frame's batch blob, if one was published.
+
+        Clears the channel so a producer that stops publishing (e.g. the
+        spin was disabled) cannot keep the render path copying a stale
+        blob forever.
+        """
+        blob = self._batch_models
+        self._batch_models = None
+        return blob

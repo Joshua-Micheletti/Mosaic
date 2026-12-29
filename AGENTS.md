@@ -56,7 +56,9 @@ src/mosaic/
   shaders/                       Slang sources + compile.py (compiles to .spv)
   engine/
     core/                        Application (lifecycle/teardown), Engine (main loop),
-                                 Camera (fly camera: yaw/pitch, view/projection matrices)
+                                 Camera (fly camera: yaw/pitch, view/projection matrices),
+                                 DemoScene (demo grid builder + spin animation — the
+                                 scene logic's home until data-driven scenes land)
     platform/
       platform.py                façade: GLFW init, window, Vulkan backend; owns close()
       window/                    Window abstraction + glfw_window (CLIENT_API = NO_API,

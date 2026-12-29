@@ -66,6 +66,10 @@ class ScenePass(RenderStage):
     _model_ubos: list[vk.VkBuffer]
     _model_ubos_mapped: list[Any]
     _model_ubo_stride: int
+    # the packed size of one model UBO (64 bytes) — the stride above can be
+    # larger when the driver demands more offset alignment; the batch blob
+    # path needs both to know whether the buffer is dense (_write_model_blob)
+    _model_ubo_size: int
     _camera_ubos: list[vk.VkBuffer]
     _camera_ubos_mapped: list[Any]
     _descriptor_pool: vk.VkDescriptorPool
@@ -483,14 +487,23 @@ class ScenePass(RenderStage):
             len(packed_camera),
         )
 
-        # Model UBOs: only entities whose transform was assigned since
-        # the last rewrite (a SceneEntity TRS setter re-composes the model
-        # and marks the entity dirty).
-        # A static scene therefore packs nothing here; the scan below is a
-        # per-entity bool check (~0.5 ms at 10k entities) and disappears
-        # with the indirect-draw path. Dirty rewrites go into the acquired
-        # image's buffer, so an in-flight frame keeps reading the matrices
-        # it was submitted with.
+        # Model UBOs — two channels, whichever the Engine published:
+        # 1) numpy batch: one blob with every model matrix (column-major,
+        #    64 bytes each, the same layout the per-entity packs produce);
+        #    bulk-copy it into this image's buffer and skip the scan.
+        # 2) per-entity: only entities whose transform was assigned since
+        #    the last rewrite (a SceneEntity TRS setter re-composes the
+        #    model and marks the entity dirty).
+        batch = self._scene.take_batch_models()
+        if batch is not None:
+            self._write_model_blob(image_index, batch)
+            return
+
+        # Per-entity channel: a static scene packs nothing here; the scan
+        # below is a per-entity bool check (~0.5 ms at 10k entities) and
+        # disappears with the indirect-draw path. Dirty rewrites go into
+        # the acquired image's buffer, so an in-flight frame keeps reading
+        # the matrices it was submitted with.
         for entity_index, entity in enumerate(self._scene.entities):
             if entity.model_dirty:
                 entity.model_dirty = False
@@ -748,6 +761,7 @@ class ScenePass(RenderStage):
         # descriptor offsets must be multiples of the alignment; it is a power
         # of two >= 16, so max(size, alignment) is always a valid stride
         self._model_ubo_stride = max(model_size, alignment)
+        self._model_ubo_size = model_size
 
         entity_count = len(self._scene.entities)
         # a zero-size VkBuffer is illegal; keep at least one UBO's worth
@@ -848,6 +862,31 @@ class ScenePass(RenderStage):
             packed,
             len(packed),
         )
+
+    def _write_model_blob(self, image_index: int, blob: bytes) -> None:
+        """
+        Copy a batch blob into the image's model buffer (one pass).
+
+        The blob holds every entity's matrix back to back (column-major,
+        `_model_ubo_size` bytes each — the layout `_write_model_ubo` packs
+        per entity). When the stride equals the matrix size the buffer is
+        dense and a single memmove covers it; otherwise copy slice by
+        slice around the alignment padding (the fallback — drivers that
+        demand more than 64 bytes of offset alignment rarely do).
+        """
+        mapped = self._model_ubos_mapped[image_index]
+        if self._model_ubo_stride == self._model_ubo_size:
+            ctypes.memmove(mapped, blob, len(blob))
+            return
+
+        size = self._model_ubo_size
+        stride = self._model_ubo_stride
+        for entity_index in range(len(blob) // size):
+            ctypes.memmove(
+                mapped.value + entity_index * stride,
+                blob[entity_index * size : (entity_index + 1) * size],
+                size,
+            )
 
     def _unmap_and_free_memory(self, memory: vk.VkDeviceMemory) -> None:
         """Unmap mapped memory, then release it (the order Vulkan requires)."""
