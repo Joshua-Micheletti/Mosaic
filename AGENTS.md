@@ -55,10 +55,15 @@ src/mosaic/
   assets/                        models (.obj) and textures (.png/.jpg)
   shaders/                       Slang sources + compile.py (compiles to .spv)
   engine/
-    core/                        Application (lifecycle/teardown), Engine (main loop)
+    core/                        Application (lifecycle/teardown), Engine (main loop),
+                                 Camera (fly camera: yaw/pitch, view/projection matrices)
     platform/
       platform.py                façade: GLFW init, window, Vulkan backend; owns close()
-      window/                    Window abstraction + glfw_window (CLIENT_API = NO_API)
+      window/                    Window abstraction + glfw_window (CLIENT_API = NO_API,
+                                 cursor grab for mouse-look)
+      input/                     backend-agnostic Input (Key/MouseButton enums,
+                                 Keyboard/Mouse state, Input façade) + glfw_input
+                                 adapter (callbacks; cursor normalized 0..1 here)
       backend/vulkan/            low-level Vulkan: surface, device, swapchain,
                                  command pool, frame sync, VulkanBackend
     renderer/
@@ -174,7 +179,16 @@ All quick-fix bugs are done (2026-12-28). Standing notes from those fixes:
 
 The `triangle_pass.py` split is done (2026-12-28): the pass is now
 `scene_pass.py` (`ScenePass`), with API-agnostic assets in `renderer/assets/`
-and Vulkan GPU wrappers in `vulkan_renderer/`. Next up, in order:
+and Vulkan GPU wrappers in `vulkan_renderer/`.
+
+The input layer + fly camera are done (2026-12-29): `platform/input/`
+(backend-agnostic `Input` with keyboard/mouse subsystems — press/release
+edges, normalized 0..1 cursor position, per-frame motion deltas — fed by a
+GLFW callback adapter; pixels never cross the boundary) and `core/camera.py`
+(yaw/pitch, no roll; WASD + Space/Ctrl movement; mouse-look gated on the
+cursor grab; Engine owns it and runs the monotonic frame timer, ScenePass
+reads its view/projection matrices). ESC quits, ALT toggles the cursor
+grab. Next up, in order:
 
 1. Collapse the 5-layer abstraction stack (Application/Engine/Renderer/
    RenderDriver/VulkanRenderer) — several layers add no value yet.

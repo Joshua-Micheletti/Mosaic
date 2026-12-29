@@ -34,8 +34,9 @@ code is heavily commented. Good foundations.
    plan is to switch to `vkCmdDrawIndexedIndirect` + `vkCmdDrawIndexedIndirectCount`
    with a compute pass doing culling, so command buffers stay static and
    culling happens on the GPU. Prerequisite framework first: compute shader
-   support and a camera abstraction. Do not start before those exist; the
-   simple re-record approach (see `multi-mesh-rendering.md` §7) covers
+   support and a camera abstraction — the camera abstraction is done
+   (`core/camera.py`, 2026-12-29); compute shader support is still pending.
+   Do not start before those exist; the simple re-record approach covers
    culling in the meantime.
 5. **`id()`-keyed dedup requires CPU assets to stay alive** — `SceneGpuAssets`
    deduplicates GPU uploads with `id(mesh)`/`id(texture)` keys. That is only
@@ -44,8 +45,7 @@ code is heavily commented. Good foundations.
    level transitions), a freed object's address can be reused by a new one
    and the dedup would silently bind the wrong GPU resource. When a dynamic
    asset system is added, preserve the invariant or replace identity keys
-   with an explicit live-aset registry in the same change (see
-   `multi-mesh-rendering.md` s§6).
+   with an explicit live-aset registry in the same change.
 
 ## Smaller polish
 
@@ -88,7 +88,7 @@ Verified with ruff + ty (+ engine launch for runtime changes); most on
 2026-12-28:
 
 - **Multi-mesh rendering (2026-12-29):** implemented per
-  `multi-mesh-rendering.md` — `ScenePass` now draws a list of entities from
+  `multi-mesh-rendering.md` (since removed) — `ScenePass` now draws a list of entities from
   an API-agnostic `Scene` (`renderer/assets/scene.py`) instead of one
   hardcoded mesh. A path-keyed asset cache (`renderer/assets/cache.py`)
   guarantees object identity and the pass deduplicates GPU uploads by
@@ -188,3 +188,22 @@ Verified with ruff + ty (+ engine launch for runtime changes); most on
   constructor chain was implemented, tried, and reverted: the plumbing
   hurt readability far more than the singleton wart did. Do not propose
   or implement constructor threading of the config again.
+- **Input layer + fly camera (2026-12-29):** `platform/input/` — a
+  backend-agnostic `Input` façade (keyboard + mouse subsystems: logical
+  `Key`/`MouseButton` enums, down/pressed/released edges, cursor position
+  normalized to 0..1, per-frame motion deltas) fed by a GLFW callback
+  adapter; pixels and GLFW input codes never cross the boundary, so a
+  future backend swaps in by writing a new adapter. `core/camera.py` —
+  fly camera: yaw/pitch orientation with no roll by construction (up is
+  derived, never stored), pitch clamped to ±89°, Z-up to match the assets.
+  `update(input, dt, mouse_look)` applies mouse deltas directly (already
+  integrated displacements — dt-scaling would make rotation frame-rate
+  dependent) and dt-scales WASD + Space/Ctrl movement;
+  `view_matrix`/`projection_matrix(aspect)` replaced the hardcoded
+  lookAt/perspective in `ScenePass.update()` — no shader changes. Engine
+  owns the camera and a monotonic frame timer, grabs the cursor at
+  startup, ALT toggles the grab (released cursor steers nothing; keys
+  still move), ESC quits. Design history lived in `input-and-camera.md`
+  (since removed). Temporary per-frame input edge-logging in `Engine` is
+  still in `_log_input_edges` — remove when no longer useful.
+  Verified: ruff + ty clean, inline math checks, hand-flown twice.

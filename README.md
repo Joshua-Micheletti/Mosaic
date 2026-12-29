@@ -15,6 +15,11 @@ The development of this Engine is done with the usage of AI (Qwen 4 35B).
 - Resize-aware swapchain (projection follows the live window aspect)
 - Toggleable vsync (`--no-vsync` presents frames with immediate mode)
 - GLFW windowing
+- Fly camera: yaw/pitch mouse-look (no roll), WASD + Space/Ctrl movement,
+  view/projection matrices feeding the existing UBO path
+- Backend-swappable input layer: keyboard/mouse state with per-frame
+  edges and normalized (0..1) cursor motion; ESC quits, ALT toggles the
+  cursor grab
 
 ## Requirements
 
@@ -58,8 +63,8 @@ src/mosaic/
   assets/                 models and textures
   shaders/                Slang sources + the compile script
   engine/
-    core/                 Application and Engine lifecycle
-    platform/             GLFW window and the Vulkan backend
+    core/                 Application and Engine lifecycle, fly Camera
+    platform/             GLFW window, input adapter, and the Vulkan backend
     renderer/             API-agnostic assets, render drivers and passes
     utils/                Vulkan helpers, lifecycle, telemetry
 ```
@@ -69,7 +74,8 @@ src/mosaic/
 - Path tracing
 - Multiple rendering backends — assets stay backend-agnostic; Vulkan is the
   first implementation
-- Camera system and game-oriented engine features
+- Game-oriented engine features on top of the now-working input layer and
+  fly camera (action mapping, animation, ...)
 
 ## License
 
