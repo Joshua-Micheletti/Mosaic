@@ -30,6 +30,19 @@ SCENE_ENTITY_COUNT = 10000
 # world units between neighbouring entities of the grid
 SCENE_ENTITY_SPACING = 2.0
 
+# radians per second that every entity's rotation advances around Z each
+# frame — the dynamic-model performance knob. Each assignment goes through
+# the SceneEntity.rotation setter (re-composes model = T * R * S and marks
+# the entity dirty), so at this speed every model UBO is rewritten every
+# frame. Set to 0.0 for the static comparison: nothing is assigned, no
+# entity is dirty, and the per-frame UBO work collapses to the camera
+# buffer alone.
+SCENE_SPIN_SPEED = math.tau / 4.0
+
+# the axis every entity spins around: the grid lies in the XY plane, so Z
+# is its "up" and the spin reads as a turntable
+SCENE_SPIN_AXIS = glm.vec3(0.0, 0.0, 1.0)
+
 
 class Engine(Closable, Runnable):
     """Manage the application lifecycle and render loop."""
@@ -76,9 +89,10 @@ class Engine(Closable, Runnable):
         descriptor sets, and per-frame UBO writes scale linearly.
 
         Entities sit on a grid centred on the origin, evenly spaced by
-        SCENE_ENTITY_SPACING, all at unit scale and without rotation, so
-        translation is the only difference between them. Transforms are
-        static for now (animation writes entity.model per frame later).
+        SCENE_ENTITY_SPACING, at identity rotation and unit scale, so
+        translation is the only difference between them. SCENE_SPIN_SPEED
+        animates every entity's rotation each frame (see _spin_scene);
+        set it to 0.0 to keep the transforms static.
         """
         # the cache returns the Model wrapper; the scene holds the inner
         # Mesh (pure geometry data) — every entity references the same
@@ -98,11 +112,7 @@ class Engine(Closable, Runnable):
                 (row - (rows - 1) / 2) * SCENE_ENTITY_SPACING,
                 0.0,
             )
-            entities.append(
-                SceneEntity(
-                    mesh=mesh, texture=texture, model=glm.translate(glm.mat4(1.0), position)
-                )
-            )
+            entities.append(SceneEntity(mesh=mesh, texture=texture, translation=position))
 
         return Scene(entities=entities)
 
@@ -142,10 +152,13 @@ class Engine(Closable, Runnable):
             # Mouse-look only applies while the cursor is grabbed: a free
             # cursor must not steer the view
             now = time.monotonic()
-            self._camera.update(
-                self._platform.input, now - last_time, mouse_look=self._cursor_grabbed
-            )
+            dt = now - last_time
             last_time = now
+            self._camera.update(self._platform.input, dt, mouse_look=self._cursor_grabbed)
+
+            # dynamic-model test: advance every entity's rotation (see the
+            # SCENE_SPIN_SPEED comment for the static-vs-dynamic knob)
+            self._spin_scene(SCENE_SPIN_SPEED * dt)
 
             # self._log_input_edges()
 
@@ -154,6 +167,21 @@ class Engine(Closable, Runnable):
                 self._renderer.resize(width=size[0], height=size[1])
 
             self._renderer.run()
+
+    def _spin_scene(self, spin_angle: float) -> None:
+        """
+        Rotate every entity around Z by `spin_angle` radians.
+
+        The worst-case animation load: each rotation assignment re-composes
+        model = T * R * S and marks the entity dirty, so the render path
+        rewrites every model UBO every frame. With a zero angle nothing is
+        assigned, no entity is dirty, and the per-frame UBO work collapses
+        to the camera buffer — that is the static side of the comparison.
+        """
+        if spin_angle == 0.0:
+            return
+        for entity in self._scene.entities:
+            entity.rotation = glm.rotate(entity.rotation, spin_angle, SCENE_SPIN_AXIS)
 
     def _log_input_edges(self) -> None:
         """

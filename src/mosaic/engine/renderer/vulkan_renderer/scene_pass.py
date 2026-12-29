@@ -483,8 +483,9 @@ class ScenePass(RenderStage):
             len(packed_camera),
         )
 
-        # Model UBOs: only entities whose model matrix was assigned since
-        # the last rewrite (the SceneEntity.model setter marks them dirty).
+        # Model UBOs: only entities whose transform was assigned since
+        # the last rewrite (a SceneEntity TRS setter re-composes the model
+        # and marks the entity dirty).
         # A static scene therefore packs nothing here; the scan below is a
         # per-entity bool check (~0.5 ms at 10k entities) and disappears
         # with the indirect-draw path. Dirty rewrites go into the acquired
