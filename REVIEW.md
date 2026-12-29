@@ -78,6 +78,14 @@ polish — all quick-fix bugs and the pass split are done.
 Verified with ruff + ty (+ engine launch for runtime changes); most on
 2026-12-28:
 
+- **Structural `id()` safety for asset dedup (2026-12-29):** `SceneGpuAssets`
+  dedup entries now hold a strong reference to their CPU asset next to the
+  GPU upload, so the `id(mesh)`/`id(texture)` keys are sound by construction
+  — a keyed object cannot be collected or have its address recycled while
+  its entry exists, instead of relying on the caches to keep everything
+  alive. Asset unloading (when it arrives) is an explicit operation: pop
+  the entry, close the upload. Former backlog item 5; see
+  `multi-mesh-rendering.md` §6.
 - **Multi-mesh rendering (2026-12-29):** implemented per
   `multi-mesh-rendering.md` — `ScenePass` now draws a list of entities from
   an API-agnostic `Scene` (`renderer/assets/scene.py`) instead of one
@@ -91,7 +99,12 @@ Verified with ruff + ty (+ engine launch for runtime changes); most on
   per-entity UBOs. The scene and caches are owned by the composition layer
   (`Engine`, which survives pass recreation and closes the texture cache
   after the renderer) and passed to `VulkanRenderer`, which borrows it; the
-  pass no longer closes borrowed CPU assets. Demo scene: 2 entities sharing
+  pass no longer closes borrowed CPU assets. GPU uploads moved out of the
+  pass the same day (2026-12-29): `SceneGpuAssets` (`scene_gpu_assets.py`),
+  owned by `VulkanRenderer`, deduplicates and uploads each unique
+  mesh/texture once; the uploads survive pass recreation, so `resize()` no
+  longer re-uploads anything, and future passes can share them. The pass
+  closes only its own per-swapchain state. Demo scene: 2 entities sharing
   1 mesh on 2 textures.
   Verified: ruff + ty clean; launches at 1x and `--samples 4` with the
   validation layer active, no VUIDs; log confirms "Scene: 2 entities,

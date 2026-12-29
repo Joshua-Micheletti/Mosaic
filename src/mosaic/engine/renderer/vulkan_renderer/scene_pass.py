@@ -565,7 +565,7 @@ class ScenePass(RenderStage):
         if not self._multisampled:
             return
 
-        #logger.info("MSAA: rendering with %d samples per pixel", int(self._sample_count))
+        # logger.info("MSAA: rendering with %d samples per pixel", int(self._sample_count))
 
         for _ in self._swapchain.swapchain_images:
             # device-local: only the GPU ever reads or writes these targets.
