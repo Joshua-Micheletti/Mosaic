@@ -32,13 +32,13 @@ class SceneEntity:
     rotation * scale, recomposed whenever any part is assigned. It is
     read-only on purpose: the TRS parts are the single source of truth.
 
-    Every TRS assignment marks the entity dirty (`model_dirty`), so the
-    render path rewrites only that entity's model UBO instead of every
-    entity's every frame (see `ScenePass.update`) — the flag is push-based
-    on purpose: comparing 10k matrices per frame would cost more than the
-    UBO packing it avoids. A transform hierarchy can be added later by
-    folding a parent's model into the parts at update time; the render
-    path only consumes `model`, so nothing downstream changes.
+    `model` seeds the initial per-entity UBO fill when the render pass is
+    created (see `ScenePass._create_model_ubos`); per-frame updates do not
+    go through the entity at all — the simulation writes its own transform
+    state and the sync layer (core/transform_sync.py) publishes the changed
+    model matrices as a batch blob. A transform hierarchy can be added
+    later by folding a parent's model into the parts at update time; the
+    render path only consumes `model`, so nothing downstream changes.
     """
 
     mesh: Mesh
@@ -47,7 +47,6 @@ class SceneEntity:
     _rotation: glm.mat4
     _scale: glm.vec3
     _model: glm.mat4
-    _model_dirty: bool
 
     def __init__(
         self,
@@ -67,8 +66,6 @@ class SceneEntity:
         self._rotation = glm.mat4(1.0) if rotation is None else rotation
         self._scale = glm.vec3(1.0) if scale is None else scale
         self._model = self._compose_model()
-        # start dirty: this entity's model UBO has never been written yet
-        self._model_dirty = True
 
     def _compose_model(self) -> glm.mat4:
         """
@@ -92,9 +89,6 @@ class SceneEntity:
     def translation(self, value: glm.vec3) -> None:
         self._translation = value
         self._model = self._compose_model()
-        # any TRS assignment marks the entity for a UBO rewrite — animation
-        # code just assigns and forgets about the dirty bookkeeping
-        self._model_dirty = True
 
     @property
     def rotation(self) -> glm.mat4:
@@ -105,7 +99,6 @@ class SceneEntity:
     def rotation(self, value: glm.mat4) -> None:
         self._rotation = value
         self._model = self._compose_model()
-        self._model_dirty = True
 
     @property
     def scale(self) -> glm.vec3:
@@ -116,26 +109,15 @@ class SceneEntity:
     def scale(self, value: glm.vec3) -> None:
         self._scale = value
         self._model = self._compose_model()
-        self._model_dirty = True
 
     @property
     def model(self) -> glm.mat4:
         """The derived world matrix (translation * rotation * scale).
 
-        Read-only: assigning a TRS part recomposes this matrix and marks
-        the entity dirty; the render path only ever reads it.
+        Read-only: assigning a TRS part recomposes this matrix; the render
+        path only ever reads it, to seed the initial UBO fill.
         """
         return self._model
-
-    @property
-    def model_dirty(self) -> bool:
-        """True when a TRS part was assigned since the last UBO rewrite."""
-        return self._model_dirty
-
-    @model_dirty.setter
-    def model_dirty(self, value: bool) -> None:
-        # the render path clears the flag after rewriting the UBO
-        self._model_dirty = value
 
 
 class Scene:
@@ -148,12 +130,13 @@ class Scene:
     """
 
     _entities: list[SceneEntity]
-    # transient render channel for the numpy-batched TRS path (see
-    # DemoScene.update / core/demo_scene.py): one blob holding every
-    # entity's model matrix (column-major, 64 bytes each), published by
-    # the scene's animation each frame and consumed by ScenePass.update.
+    # transient render channel for the batched model matrices (see
+    # core/transform_sync.py): one blob holding every entity's model
+    # matrix (column-major, 64 bytes each), published by the sync layer
+    # whenever a transform changed and consumed by ScenePass.update.
     # Opaque bytes on purpose — this module stays numpy-free — and None
-    # means "no batch this frame; fall back to the per-entity state".
+    # means "nothing changed; the buffers already hold the current
+    # matrices".
     _batch_models: bytes | None
 
     def __init__(self, entities: list[SceneEntity]) -> None:
@@ -167,21 +150,21 @@ class Scene:
 
     def set_batch_models(self, blob: bytes) -> None:
         """
-        Publish this frame's batch model matrices for the render path.
+        Publish the batch model matrices for the render path.
 
-        Transient: the blob replaces every entity's model UBO data at the
-        next update(). Per-entity TRS state is left untouched (and stale)
-        while this channel is active — the demo scene's batch composition
-        (DemoScene.update) is the only animation source for it.
+        Transient: the blob replaces the entities' model UBO data at the
+        next update(). It is the sync layer's output (core/transform_sync.py)
+        and the single source of per-frame model matrices; the per-entity
+        TRS state only seeds the initial fill.
         """
         self._batch_models = blob
 
     def take_batch_models(self) -> bytes | None:
         """
-        Consume this frame's batch blob, if one was published.
+        Consume the batch blob, if one was published.
 
-        Clears the channel so a producer that stops publishing (e.g. the
-        spin was disabled) cannot keep the render path copying a stale
+        Clears the channel so a producer that stops publishing (e.g. every
+        transform went static) cannot keep the render path copying a stale
         blob forever.
         """
         blob = self._batch_models

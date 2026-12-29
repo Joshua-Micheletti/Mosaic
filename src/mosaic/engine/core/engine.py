@@ -8,7 +8,8 @@ from pyglm import glm
 
 from mosaic.engine.core.camera import Camera
 from mosaic.engine.core.demo_scene import DemoScene
-from mosaic.engine.platform.input.input import Input, Key, MouseButton
+from mosaic.engine.core.transform_sync import TransformSync
+from mosaic.engine.platform.input.input import Key
 from mosaic.engine.platform.platform import Platform
 from mosaic.engine.renderer.assets.cache import ModelCache, TextureCache
 from mosaic.engine.renderer.renderer import Renderer
@@ -34,6 +35,12 @@ class Engine(Closable, Runnable):
         self._model_cache = ModelCache()
         self._texture_cache = TextureCache()
         self._demo_scene = DemoScene(self._model_cache, self._texture_cache)
+        # the sync layer is the "someone else" that turns the scene's state
+        # changes into GPU uploads: it diffs the transform state against
+        # what the GPU last saw and recomposes only what changed (see
+        # core/transform_sync.py). The scene simulation never marks
+        # anything dirty — that bookkeeping lives entirely here.
+        self._transform_sync = TransformSync(self._demo_scene)
         # the composition layer owns the camera too: it is backend-agnostic
         # state (orientation + view/projection matrices), borrowed by the
         # renderer and read by the scene pass each frame. The initial
@@ -91,10 +98,11 @@ class Engine(Closable, Runnable):
             last_time = now
             self._camera.update(self._platform.input, dt, mouse_look=self._cursor_grabbed)
 
-            # advance the scene's animation: the engine only hands over
-            # the elapsed time — what the scene does with it (spin a
-            # subset, publish dirty matrices, …) is DemoScene's business
+            # advance the scene's simulation — it only writes the new
+            # transform state — then let the sync layer diff that state
+            # against what the GPU last saw and publish only what changed
             self._demo_scene.update(dt)
+            self._transform_sync.sync()
 
             # self._log_input_edges()
 
@@ -103,7 +111,6 @@ class Engine(Closable, Runnable):
                 self._renderer.resize(width=size[0], height=size[1])
 
             self._renderer.run()
-
 
     @override
     def close(self) -> None:

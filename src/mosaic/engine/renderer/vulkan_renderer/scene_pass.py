@@ -487,27 +487,17 @@ class ScenePass(RenderStage):
             len(packed_camera),
         )
 
-        # Model UBOs — two channels, whichever the Engine published:
-        # 1) numpy batch: one blob with every model matrix (column-major,
-        #    64 bytes each, the same layout the per-entity packs produce);
-        #    bulk-copy it into this image's buffer and skip the scan.
-        # 2) per-entity: only entities whose transform was assigned since
-        #    the last rewrite (a SceneEntity TRS setter re-composes the
-        #    model and marks the entity dirty).
+        # Model UBOs — one channel: the batch blob TransformSync publishes
+        # whenever any entity's transform changed (column-major mat4s, 64
+        # bytes each, the layout _write_model_ubo packs). Bulk-copy it into
+        # the acquired image's buffer. When nothing changed the sync
+        # publishes nothing and this image's buffer already holds the right
+        # matrices, so there is nothing to write — the write only ever
+        # targets the acquired image, so an in-flight frame keeps reading
+        # the matrices it was submitted with.
         batch = self._scene.take_batch_models()
         if batch is not None:
             self._write_model_blob(image_index, batch)
-            return
-
-        # Per-entity channel: a static scene packs nothing here; the scan
-        # below is a per-entity bool check (~0.5 ms at 10k entities) and
-        # disappears with the indirect-draw path. Dirty rewrites go into
-        # the acquired image's buffer, so an in-flight frame keeps reading
-        # the matrices it was submitted with.
-        for entity_index, entity in enumerate(self._scene.entities):
-            if entity.model_dirty:
-                entity.model_dirty = False
-                self._write_model_ubo(image_index, entity_index, entity.model)
 
     @override
     def resize(self, width: int = 0, height: int = 0) -> None:
@@ -752,9 +742,12 @@ class ScenePass(RenderStage):
         the stride query below.
 
         The buffers are filled here (not lazily on the first update) because
-        a pass recreation on resize must not hand the GPU garbage: entity
-        dirty flags are cleared by update() once, so the creation-time fill
-        is the only write that is guaranteed to happen for the new buffers.
+        a pass recreation on resize must not hand the GPU garbage. The sync
+        layer (core/transform_sync.py) only publishes when an entity's
+        transform actually changed, so this creation-time fill is what
+        guarantees the fresh buffers start valid: static entities are already
+        correct (they never move), and animated entities self-heal on the
+        next sync that sees them change.
         """
         model_size = len(ModelUniformBuffer(glm.mat4(1.0)).to_bytes())
         alignment = self._device.physical_device_properties.limits.minUniformBufferOffsetAlignment
