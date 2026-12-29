@@ -24,7 +24,10 @@ displacements since the last call — already integrated over time — so
 they are applied directly; scaling them by dt would make total rotation
 frame-rate dependent. The dt timer scales the held-key movement instead,
 which is what actually needs it (held keys must cover the same distance
-per second at any frame rate).
+per second at any frame rate). The cursor is optional input: update()
+takes a mouse_look flag the engine sets from the cursor-grab state —
+with the cursor released, motion steers nothing and only keys move the
+camera.
 """
 
 from __future__ import annotations
@@ -45,7 +48,7 @@ _MAX_PITCH_DEGREES = 89.0
 
 class Camera:
     """
-    Fly camera: yaw/pitch orientation (no roll) and WASD movement.
+    Fly camera: yaw/pitch orientation (no roll), WASD + Space/Ctrl movement.
 
     Produces the view/projection matrices for the renderer; the basis
     vectors (forward/right/up) are derived from the orientation.
@@ -109,7 +112,7 @@ class Camera:
         # yaw: angle in the XY plane from +X, CCW positive
         self.yaw = math.degrees(math.atan2(direction.y, direction.x))
 
-    def update(self, user_input: Input, dt: float) -> None:
+    def update(self, user_input: Input, dt: float, mouse_look: bool = True) -> None:
         """
         Advance the camera one frame from the current input state.
 
@@ -119,8 +122,14 @@ class Camera:
         speed is frame-rate independent. Mouse deltas are already
         integrated displacements and are applied as-is — see the module
         docstring for why dt must *not* scale them.
+
+        mouse_look gates the cursor: when False (the cursor is released),
+        the camera ignores mouse motion entirely and only keys move it.
+        The engine decides — whether raw cursor motion means "look" is
+        policy, and the camera stays free of window/cursor-mode knowledge.
         """
-        self._apply_mouse_look(user_input.mouse)
+        if mouse_look:
+            self._apply_mouse_look(user_input.mouse)
         self._apply_key_movement(user_input.keyboard, dt)
 
     @property
@@ -141,6 +150,16 @@ class Camera:
         Degenerate only when forward is parallel to world up — prevented
         by the pitch clamp."""
         return glm.normalize(glm.cross(self.forward, WORLD_UP))
+
+    @property
+    def horizontal_forward(self) -> glm.vec3:
+        """Unit forward direction projected onto the world ground plane
+        (XY, Z-up): the view direction with pitch flattened out, so W/S
+        keep moving horizontally no matter which way the camera looks.
+        Already unit length (cos² + sin² = 1); well-defined because the
+        pitch clamp keeps forward off the vertical."""
+        yaw = math.radians(self._yaw)
+        return glm.vec3(math.cos(yaw), math.sin(yaw), 0.0)
 
     @property
     def up(self) -> glm.vec3:
@@ -179,16 +198,20 @@ class Camera:
     def _apply_key_movement(self, keyboard: Keyboard, dt: float) -> None:
         direction = glm.vec3(0.0)
         if keyboard.is_down(Key.W):
-            direction += self.forward
+            direction += self.horizontal_forward
         if keyboard.is_down(Key.S):
-            direction -= self.forward
+            direction -= self.horizontal_forward
         if keyboard.is_down(Key.D):
             direction += self.right
         if keyboard.is_down(Key.A):
             direction -= self.right
-        if keyboard.is_down(Key.E):
+        # vertical: Space/Ctrl (and Q/E) along the *world* up axis, not the
+        # camera's tilted up vector — "up" stays up even when looking
+        # steeply up or down (standard FPS convention, pairs with the
+        # pitch-flattened W/S)
+        if keyboard.is_down(Key.SPACE) or keyboard.is_down(Key.E):
             direction += WORLD_UP
-        if keyboard.is_down(Key.Q):
+        if keyboard.is_down(Key.CONTROL) or keyboard.is_down(Key.Q):
             direction -= WORLD_UP
 
         # normalize so diagonals aren't faster than straight moves; the

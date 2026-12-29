@@ -19,6 +19,8 @@ class Key(Enum):
     ARROW_UP = auto()
     ARROW_DOWN = auto()
     SHIFT = auto()
+    CONTROL = auto()
+    ALT = auto()
     SPACE = auto()
     ESCAPE = auto()
 

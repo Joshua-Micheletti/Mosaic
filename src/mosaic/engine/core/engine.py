@@ -40,7 +40,10 @@ class Engine(Closable, Runnable):
         self._camera = Camera(position=glm.vec3(2.0, 2.0, 2.0))
         self._camera.look_at(glm.vec3(0.0, 0.0, 0.0))
         # mouse-look needs the cursor out of the way: grab it so movement
-        # keeps arriving at the window edges (GLFW hides it in this mode)
+        # keeps arriving at the window edges (GLFW hides it in this mode).
+        # ALT toggles this (see run()); the engine mirrors the state since
+        # the window doesn't expose it
+        self._cursor_grabbed = True
         self._platform.window.set_cursor_grabbed(True)
         self._renderer = Renderer(
             driver=VulkanRenderer(self._platform.backend, self._scene, self._camera)
@@ -100,14 +103,35 @@ class Engine(Closable, Runnable):
             # query state/edges after this point
             self._platform.input.update()
 
+            keyboard = self._platform.input.keyboard
+
+            # ESC quits: breaking here hands control back to Application,
+            # whose finally block closes the engine down
+            if keyboard.was_pressed(Key.ESCAPE):
+                logger.info("escape pressed: closing")
+                break
+
+            # ALT toggles the cursor grab: released for the OS cursor
+            # (menus, window management), grabbed again to resume
+            # mouse-look. Edge-triggered, so holding ALT doesn't re-toggle
+            # every frame
+            if keyboard.was_pressed(Key.ALT):
+                self._cursor_grabbed = not self._cursor_grabbed
+                self._platform.window.set_cursor_grabbed(self._cursor_grabbed)
+                logger.info("cursor grabbed: %s", self._cursor_grabbed)
+
             # advance the camera with real elapsed time so movement is
             # frame-rate independent (mouse deltas need no scaling — they
-            # are already integrated displacements, see camera.py)
+            # are already integrated displacements, see camera.py).
+            # Mouse-look only applies while the cursor is grabbed: a free
+            # cursor must not steer the view
             now = time.monotonic()
-            self._camera.update(self._platform.input, now - last_time)
+            self._camera.update(
+                self._platform.input, now - last_time, mouse_look=self._cursor_grabbed
+            )
             last_time = now
 
-            self._log_input_edges()
+            # self._log_input_edges()
 
             size = self._platform.window.handle_resize()
             if size is not None:

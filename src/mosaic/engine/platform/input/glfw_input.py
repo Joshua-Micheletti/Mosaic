@@ -31,6 +31,10 @@ _KEY_MAP: dict[int, Key] = {
     glfw.KEY_DOWN: Key.ARROW_DOWN,
     glfw.KEY_LEFT_SHIFT: Key.SHIFT,
     glfw.KEY_RIGHT_SHIFT: Key.SHIFT,
+    glfw.KEY_LEFT_CONTROL: Key.CONTROL,
+    glfw.KEY_RIGHT_CONTROL: Key.CONTROL,
+    glfw.KEY_LEFT_ALT: Key.ALT,
+    glfw.KEY_RIGHT_ALT: Key.ALT,
     glfw.KEY_SPACE: Key.SPACE,
     glfw.KEY_ESCAPE: Key.ESCAPE,
 }
