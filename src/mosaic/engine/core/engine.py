@@ -1,6 +1,7 @@
 """Engine Module."""
 
 import logging
+import math
 import time
 from typing import override
 
@@ -18,6 +19,16 @@ from mosaic.engine.utils.lifecycle.runnable import Runnable
 from mosaic.engine.utils.path_utils import important_directories
 
 logger = logging.getLogger(__name__)
+
+# how many entities _build_scene puts in the demo scene — the performance
+# knob. Every entity shares one mesh and one texture (the caches guarantee
+# identity), so GPU memory stays flat while draw count, descriptor sets,
+# and per-frame UBO writes scale linearly with this value. Raise it until
+# the frame rate drops, then look at where the cost lands.
+SCENE_ENTITY_COUNT = 10000
+
+# world units between neighbouring entities of the grid
+SCENE_ENTITY_SPACING = 2.0
 
 
 class Engine(Closable, Runnable):
@@ -55,40 +66,45 @@ class Engine(Closable, Runnable):
 
     def _build_scene(self) -> Scene:
         """
-        Build the demo scene: two entities sharing one mesh.
+        Build the demo scene: SCENE_ENTITY_COUNT copies of one model.
 
-        Both entities reference the same viking room Mesh object, so
-        ScenePass uploads it once (a single vertex/index buffer pair) and
-        draws it twice with different transforms and textures — the
-        identity-based dedup in action. Assets go through the caches, so
-        the same file loaded twice yields the same object.
+        Every entity references the same Mesh and Texture objects (the
+        caches guarantee identity), so ScenePass uploads the geometry and
+        the image once each and draws the mesh N times — the
+        identity-based dedup in action. That makes SCENE_ENTITY_COUNT a
+        clean performance knob: GPU memory stays flat while draw count,
+        descriptor sets, and per-frame UBO writes scale linearly.
 
-        Transforms are static for now (animation writes entity.model per
-        frame later).
+        Entities sit on a grid centred on the origin, evenly spaced by
+        SCENE_ENTITY_SPACING, all at unit scale and without rotation, so
+        translation is the only difference between them. Transforms are
+        static for now (animation writes entity.model per frame later).
         """
         # the cache returns the Model wrapper; the scene holds the inner
-        # Mesh (pure geometry data) — both entities reference the same
+        # Mesh (pure geometry data) — every entity references the same
         # object, which is what the pass deduplicates on
         mesh = self._model_cache.get(important_directories["models"] / "viking_room.obj").mesh
-        room_texture = self._texture_cache.get(
-            important_directories["textures"] / "viking_room.png"
-        )
-        alt_texture = self._texture_cache.get(important_directories["textures"] / "viking_room.png")
+        texture = self._texture_cache.get(important_directories["textures"] / "viking_room.png")
 
-        return Scene(
-            entities=[
-                SceneEntity(mesh=mesh, texture=room_texture, model=glm.mat4(1.0)),
-                # second copy of the same mesh: scaled down and offset so
-                # both are visible from the default camera
+        # grid centred on the origin: enough columns to fit the count,
+        # rows for whatever is left over, cells SCENE_ENTITY_SPACING apart
+        cols = max(1, math.ceil(math.sqrt(SCENE_ENTITY_COUNT)))
+        rows = math.ceil(SCENE_ENTITY_COUNT / cols)
+        entities: list[SceneEntity] = []
+        for index in range(SCENE_ENTITY_COUNT):
+            col, row = index % cols, index // cols
+            position = glm.vec3(
+                (col - (cols - 1) / 2) * SCENE_ENTITY_SPACING,
+                (row - (rows - 1) / 2) * SCENE_ENTITY_SPACING,
+                0.0,
+            )
+            entities.append(
                 SceneEntity(
-                    mesh=mesh,
-                    texture=alt_texture,
-                    model=glm.translate(
-                        glm.scale(glm.mat4(1.0), glm.vec3(0.5)), glm.vec3(1.0, 0.0, 1.0)
-                    ),
-                ),
-            ]
-        )
+                    mesh=mesh, texture=texture, model=glm.translate(glm.mat4(1.0), position)
+                )
+            )
+
+        return Scene(entities=entities)
 
     @override
     def run(self) -> None:
