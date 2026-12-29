@@ -1,10 +1,12 @@
 """Engine Module."""
 
 import logging
+import time
 from typing import override
 
 from pyglm import glm
 
+from mosaic.engine.core.camera import Camera
 from mosaic.engine.platform.input.input import Input, Key, MouseButton
 from mosaic.engine.platform.platform import Platform
 from mosaic.engine.renderer.assets.cache import ModelCache, TextureCache
@@ -30,7 +32,19 @@ class Engine(Closable, Runnable):
         self._model_cache = ModelCache()
         self._texture_cache = TextureCache()
         self._scene = self._build_scene()
-        self._renderer = Renderer(driver=VulkanRenderer(self._platform.backend, self._scene))
+        # the composition layer owns the camera too: it is backend-agnostic
+        # state (orientation + view/projection matrices), borrowed by the
+        # renderer and read by the scene pass each frame. The initial
+        # orientation reproduces the previous hardcoded lookAt: from
+        # (2, 2, 2) toward the origin, Z-up (see camera.py)
+        self._camera = Camera(position=glm.vec3(2.0, 2.0, 2.0))
+        self._camera.look_at(glm.vec3(0.0, 0.0, 0.0))
+        # mouse-look needs the cursor out of the way: grab it so movement
+        # keeps arriving at the window edges (GLFW hides it in this mode)
+        self._platform.window.set_cursor_grabbed(True)
+        self._renderer = Renderer(
+            driver=VulkanRenderer(self._platform.backend, self._scene, self._camera)
+        )
         # last-seen cursor position, for the change-only logging in
         # _log_input_edges (-1.0 sentinel: the first reading always logs)
         self._last_mouse_x = -1.0
@@ -76,12 +90,23 @@ class Engine(Closable, Runnable):
     @override
     def run(self) -> None:
         """Run the render loop until the window is closed."""
+        # frame timer for the camera: monotonic so it can't jump with
+        # wall-clock changes (NTP, suspend/resume)
+        last_time = time.monotonic()
         while not self._platform.window.should_close:
             self._platform.poll_events()
 
-            # drain this frame's input events; consumers (the camera later)
+            # drain this frame's input events; consumers (the camera)
             # query state/edges after this point
             self._platform.input.update()
+
+            # advance the camera with real elapsed time so movement is
+            # frame-rate independent (mouse deltas need no scaling — they
+            # are already integrated displacements, see camera.py)
+            now = time.monotonic()
+            self._camera.update(self._platform.input, now - last_time)
+            last_time = now
+
             self._log_input_edges()
 
             size = self._platform.window.handle_resize()

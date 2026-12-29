@@ -70,3 +70,14 @@ class Window(Closable, Resizable):
             int | None: Handle of the created surface.
 
         """
+
+    @abstractmethod
+    def set_cursor_grabbed(self, grabbed: bool) -> None:
+        """
+        Grab or release the OS cursor for this window.
+
+        When grabbed, the cursor is hidden and confined: mouse movement
+        keeps arriving even past the window edges (what mouse-look needs —
+        an ungrabbed cursor pins to the edge and deltas stop). When
+        released, the cursor is visible and free to leave the window.
+        """

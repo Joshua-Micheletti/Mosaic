@@ -14,6 +14,7 @@ from mosaic.engine.renderer.vulkan_renderer.vulkan_command_pool import VulkanCom
 from mosaic.engine.utils.vulkan.debug import check
 
 if TYPE_CHECKING:
+    from mosaic.engine.core.camera import Camera
     from mosaic.engine.platform.backend.vulkan.vulkan_backend import VulkanBackend
     from mosaic.engine.renderer.assets.scene import Scene
     from mosaic.engine.renderer.vulkan_renderer.vulkan_render_stage import RenderStage
@@ -22,7 +23,7 @@ if TYPE_CHECKING:
 class VulkanRenderer(RenderDriver):
     """Record configured render stages and ask the backend to present each frame."""
 
-    def __init__(self, backend: VulkanBackend, scene: Scene) -> None:
+    def __init__(self, backend: VulkanBackend, scene: Scene, camera: Camera) -> None:
         self._backend = backend
         self._command_pool = VulkanCommandPool(
             backend.device, len(backend.swapchain.swapchain_images)
@@ -31,13 +32,18 @@ class VulkanRenderer(RenderDriver):
         # built here: it is API-agnostic content data and must survive pass
         # recreation (see multi-mesh-rendering.md §5/§6)
         self._scene = scene
+        # the camera is borrowed from the Engine the same way: backend-agnostic
+        # state (orientation + view/projection matrices) that the passes read
+        # each frame in update() — no shader changes, the UBO already carries
+        # view/proj per draw
+        self._camera = camera
         # the GPU uploads of the scene's meshes/textures are owned here, not
         # by the passes: they depend only on the device, so they survive pass
         # recreation (resize) instead of being re-uploaded, and every pass
         # drawing the scene shares them (see SceneGpuAssets)
         self._gpu_assets = SceneGpuAssets(scene, backend.device, self._command_pool.command_pool)
         self._passes: list[RenderStage] = [
-            ScenePass(backend.device, backend.swapchain, self._scene, self._gpu_assets)
+            ScenePass(backend.device, backend.swapchain, self._scene, self._gpu_assets, camera)
         ]
         self._record_command_buffers()
 
@@ -94,6 +100,7 @@ class VulkanRenderer(RenderDriver):
                 self._backend.swapchain,
                 self._scene,
                 self._gpu_assets,
+                self._camera,
             )
         ]
 

@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
     from vulkan_py.handles import VkDescriptorSet
 
+    from mosaic.engine.core.camera import Camera
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
     from mosaic.engine.platform.backend.vulkan.vulkan_swapchain import VulkanSwapchain
     from mosaic.engine.renderer.assets.scene import Scene
@@ -65,6 +66,7 @@ class ScenePass(RenderStage):
     _descriptor_sets: list[list[vk.VkDescriptorSet]]
     _scene: Scene
     _gpu_assets: SceneGpuAssets
+    _camera: Camera
     _depth_image: vk.VkImage
     _depth_image_view: vk.VkImageView
     _depth_image_memory: vk.VkDeviceMemory
@@ -80,6 +82,7 @@ class ScenePass(RenderStage):
         swapchain: VulkanSwapchain,
         scene: Scene,
         gpu_assets: SceneGpuAssets,
+        camera: Camera,
     ) -> None:
         self._device = device
         self._swapchain = swapchain
@@ -88,6 +91,10 @@ class ScenePass(RenderStage):
         # the pass only owns the per-swapchain rendering state built below
         self._scene = scene
         self._gpu_assets = gpu_assets
+        # the camera is borrowed from the Engine (via the renderer): it owns
+        # the orientation state and the matrices; the pass only reads them
+        # each frame in update()
+        self._camera = camera
 
         # MSAA implementation lives in this pass: the swapchain only picks
         # and exposes the sample count (it needs it to add TRANSFER_DST to
@@ -444,23 +451,18 @@ class ScenePass(RenderStage):
 
     @override
     def update(self, image_index: int) -> None:
-        # view/proj depend only on the swapchain extent — compute them once
+        # view/proj come from the camera (its orientation/position state is
+        # owned by the Engine and advanced each frame); the aspect ratio is
+        # a swapchain property, so the renderer supplies it. Compute once
         # per call, not per entity. Model matrices come from the scene
         # entities (static transforms for now; animation writes entity.model
         # per frame later).
-        view = glm.lookAt(
-            glm.vec3(2.0, 2.0, 2.0),
-            glm.vec3(0.0, 0.0, 0.0),
-            glm.vec3(0.0, 0.0, 1.0),
-        )
-        proj = glm.perspectiveRH_ZO(
-            glm.radians(45.0),
+        view = self._camera.view_matrix
+        proj = self._camera.projection_matrix(
             # Use the live swapchain extent so the projection matches the
             # viewport on every resize (hardcoding 1280/720 distorts the
             # image whenever the window is not at that aspect ratio).
             self._swapchain.swapchain_extent.width / self._swapchain.swapchain_extent.height,
-            0.1,
-            10.0,
         )
 
         # The backend hands us the acquired swapchain image index (not a frame

@@ -78,6 +78,9 @@ class Mouse:
     Position is normalized to 0..1 across the window (0 = left/top edge,
     1 = right/bottom edge), so the engine works in resolution-independent
     coordinates — backends convert their pixel spaces at the boundary.
+    With the cursor grabbed (GLFW's disabled mode, which mouse-look uses),
+    GLFW reports unbounded accumulated positions instead, so x/y may
+    leave 0..1; the deltas stay correct.
     """
 
     _down: set[MouseButton]

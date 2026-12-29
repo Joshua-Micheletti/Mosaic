@@ -114,6 +114,19 @@ class GLFWWindow(Window):
 
         return surface_handle.value
 
+    @override
+    def set_cursor_grabbed(self, grabbed: bool) -> None:
+        # CURSOR_DISABLED both hides the cursor and grabs it, so motion
+        # keeps arriving unbounded past the window edges — glfwGetCursorPos
+        # then reports the accumulated virtual position (which the input
+        # adapter normalizes; positions may leave 0..1, deltas stay
+        # correct). CURSOR_NORMAL restores the visible, free cursor.
+        glfw.set_input_mode(
+            self._window,
+            glfw.CURSOR,
+            glfw.CURSOR_DISABLED if grabbed else glfw.CURSOR_NORMAL,
+        )
+
     def _on_framebuffer_resize(
         self, _window: _Pointer[glfw._GLFWwindow], width: int, height: int
     ) -> None:
