@@ -46,6 +46,17 @@ code is heavily commented. Good foundations.
    and the dedup would silently bind the wrong GPU resource. When a dynamic
    asset system is added, preserve the invariant or replace identity keys
    with an explicit live-aset registry in the same change.
+6. **Runtime entity add/remove + data-driven scenes (future, 2026-12-29)** —
+   the object-style authoring façade (`DemoScene.create_entity`/`entity` →
+   `EntityHandle`, `core/entity_handle.py`) is build-time only: the renderer
+   sizes UBOs and descriptor sets from the entity count when the pass is
+   created, and `TransformSync` holds the state arrays by reference. Dynamic
+   add/remove needs: GPU buffer/descriptor growth (or a capacity cap with a
+   free list), handle invalidation on removal (generation counter or
+   swap-remove bookkeeping), and sync re-sizing. Per-entity motion setters
+   (created entities start static — zero motion parameters) and the scene-
+   file loader arrive with the same work; the arrays `EntityHandle` writes
+   are exactly what a scene file would carry.
 
 ## Smaller polish
 
