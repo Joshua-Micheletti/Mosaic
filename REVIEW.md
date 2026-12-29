@@ -37,6 +37,15 @@ code is heavily commented. Good foundations.
    support and a camera abstraction. Do not start before those exist; the
    simple re-record approach (see `multi-mesh-rendering.md` §7) covers
    culling in the meantime.
+5. **`id()`-keyed dedup requires CPU assets to stay alive** — `SceneGpuAssets`
+   deduplicates GPU uploads with `id(mesh)`/`id(texture)` keys. That is only
+   sound while every keyed object is kept alive (today the caches hold strong
+   references for the whole run). If assets are ever unloaded (streaming,
+   level transitions), a freed object's address can be reused by a new one
+   and the dedup would silently bind the wrong GPU resource. When a dynamic
+   asset system is added, preserve the invariant or replace identity keys
+   with an explicit live-aset registry in the same change (see
+   `multi-mesh-rendering.md` s§6).
 
 ## Smaller polish
 
@@ -78,14 +87,6 @@ polish — all quick-fix bugs and the pass split are done.
 Verified with ruff + ty (+ engine launch for runtime changes); most on
 2026-12-28:
 
-- **Structural `id()` safety for asset dedup (2026-12-29):** `SceneGpuAssets`
-  dedup entries now hold a strong reference to their CPU asset next to the
-  GPU upload, so the `id(mesh)`/`id(texture)` keys are sound by construction
-  — a keyed object cannot be collected or have its address recycled while
-  its entry exists, instead of relying on the caches to keep everything
-  alive. Asset unloading (when it arrives) is an explicit operation: pop
-  the entry, close the upload. Former backlog item 5; see
-  `multi-mesh-rendering.md` §6.
 - **Multi-mesh rendering (2026-12-29):** implemented per
   `multi-mesh-rendering.md` — `ScenePass` now draws a list of entities from
   an API-agnostic `Scene` (`renderer/assets/scene.py`) instead of one
