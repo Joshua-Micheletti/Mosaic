@@ -965,70 +965,113 @@ class ScenePass(RenderStage):
         model_range = len(ModelUniformBuffer(glm.mat4(1.0)).to_bytes())
         camera_range = len(CameraUniformBuffer(glm.mat4(1.0), glm.mat4(1.0)).to_bytes())
 
+        # Batched writes: instead of one vkUpdateDescriptorSets call per
+        # entity (300k calls for a 100k-entity grid), one contiguous write
+        # array per image — [model, camera, texture] per entity, in entity
+        # order — submitted in a single call. The driver copies the struct
+        # contents at call time, so everything the writes point into only
+        # needs to outlive the call.
+        #
+        # The writes point into three small tables (all locals here, so
+        # they stay alive until each call returns):
+        #   * one VkDescriptorBufferInfo per entity — its offset into the
+        #     image's big model buffer varies (alignment-safe by
+        #     construction: the stride was chosen for that in
+        #     _create_model_ubos),
+        #   * one VkDescriptorBufferInfo per image — the camera UBO, the
+        #     same for every entity of that image,
+        #   * one VkDescriptorImageInfo per *unique* texture ID — a scene
+        #     shares a handful of textures across its entities, so nearly
+        #     every texture write points at the same struct.
+        # Pointers into the per-entity model table are built by casting
+        # the table's base address plus the element stride; a cast pointer
+        # does NOT keep its target alive, which is why the owning structs
+        # are stored alongside the pointers.
+        texture_structs: dict[int, vk.VkDescriptorImageInfo] = {}
+        texture_ptrs: dict[int, Any] = {}
+
         for image_index in range(image_count):
+            # the model slice table for this image, filled once
+            model_infos = (vk.VkDescriptorBufferInfo * entity_count)()
             for entity_index in range(entity_count):
-                # the model write points at this entity's slice of the big
-                # per-image buffer (offset must be alignment-safe — the
-                # stride was chosen for that in _create_model_ubos)
-                model_info = vk.VkDescriptorBufferInfo(
+                model_infos[entity_index] = vk.VkDescriptorBufferInfo(
                     buffer=self._model_ubos[image_index],
                     offset=entity_index * self._model_ubo_stride,
                     range=model_range,
                 )
+            model_base = ctypes.addressof(model_infos)
+            model_step = ctypes.sizeof(vk.VkDescriptorBufferInfo)
 
-                # the camera write points at the whole per-image buffer
-                camera_info = vk.VkDescriptorBufferInfo(
-                    buffer=self._camera_ubos[image_index],
-                    offset=0,
-                    range=camera_range,
-                )
+            # the camera write points at the whole per-image buffer; one
+            # struct and one pointer object shared by all its writes
+            camera_info = vk.VkDescriptorBufferInfo(
+                buffer=self._camera_ubos[image_index],
+                offset=0,
+                range=camera_range,
+            )
+            camera_ptr = ctypes.cast(
+                ctypes.addressof(camera_info),
+                ctypes.POINTER(vk.VkDescriptorBufferInfo),
+            )
 
+            writes = (vk.VkWriteDescriptorSet * (entity_count * 3))()
+            for entity_index in range(entity_count):
                 # the texture write is static: set once here, only the UBO
                 # contents change per frame. The store's int32 texture IDs
                 # key into the renderer-owned uploads (no per-entity Python
                 # objects on the hot path)
                 texture_id = int(self._store.texture_ids[entity_index])
-                gpu_texture = self._gpu_assets.texture_for(texture_id)
-                image_info = vk.VkDescriptorImageInfo(
-                    sampler=gpu_texture.sampler,
-                    imageView=gpu_texture.image_view,
-                    imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                )
+                texture_ptr = texture_ptrs.get(texture_id)
+                if texture_ptr is None:
+                    gpu_texture = self._gpu_assets.texture_for(texture_id)
+                    texture_structs[texture_id] = vk.VkDescriptorImageInfo(
+                        sampler=gpu_texture.sampler,
+                        imageView=gpu_texture.image_view,
+                        imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    )
+                    texture_ptr = ctypes.cast(
+                        ctypes.addressof(texture_structs[texture_id]),
+                        ctypes.POINTER(vk.VkDescriptorImageInfo),
+                    )
+                    texture_ptrs[texture_id] = texture_ptr
 
-                model_descriptor_write = vk.VkWriteDescriptorSet(
-                    dstSet=self._descriptor_sets[image_index][entity_index],
+                dst_set = self._descriptor_sets[image_index][entity_index]
+                base = entity_index * 3
+                writes[base] = vk.VkWriteDescriptorSet(
+                    dstSet=dst_set,
                     dstBinding=0,
                     dstArrayElement=0,
                     descriptorCount=1,
                     descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                    pBufferInfo=pointer(model_info),
+                    pBufferInfo=ctypes.cast(
+                        model_base + entity_index * model_step,
+                        ctypes.POINTER(vk.VkDescriptorBufferInfo),
+                    ),
                 )
-
-                camera_descriptor_write = vk.VkWriteDescriptorSet(
-                    dstSet=self._descriptor_sets[image_index][entity_index],
+                writes[base + 1] = vk.VkWriteDescriptorSet(
+                    dstSet=dst_set,
                     dstBinding=1,
                     dstArrayElement=0,
                     descriptorCount=1,
                     descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                    pBufferInfo=pointer(camera_info),
+                    pBufferInfo=camera_ptr,
                 )
-
-                image_descriptor_write = vk.VkWriteDescriptorSet(
-                    dstSet=self._descriptor_sets[image_index][entity_index],
+                writes[base + 2] = vk.VkWriteDescriptorSet(
+                    dstSet=dst_set,
                     dstBinding=2,
                     dstArrayElement=0,
                     descriptorCount=1,
                     descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                    pImageInfo=pointer(image_info),
+                    pImageInfo=texture_ptr,
                 )
 
-                descriptor_writes = (vk.VkWriteDescriptorSet * 3)(
-                    model_descriptor_write, camera_descriptor_write, image_descriptor_write
-                )
-
-                self._device.device.vkUpdateDescriptorSets(
-                    len(descriptor_writes),
-                    descriptor_writes,
-                    0,
-                    None,
-                )
+            # one call for the whole image's writes. Not wrapped in
+            # check(): vkUpdateDescriptorSets returns void, so there is no
+            # result to compare — genuine failures surface through the
+            # validation layer / debug messenger instead.
+            self._device.device.vkUpdateDescriptorSets(
+                len(writes),
+                writes,
+                0,
+                None,
+            )
