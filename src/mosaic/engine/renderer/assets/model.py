@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pywavefront
 from pyglm import glm
 
@@ -12,8 +13,60 @@ from mosaic.engine.renderer.assets.mesh import Mesh, Vertex
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from pywavefront.material import Material
+
 # pywavefront vertex format component widths: T2F=uv, C3F=color, N3F=normal, V3F=position
 _COMPONENTS = {"T2F": 2, "C3F": 3, "N3F": 3, "V3F": 3}
+
+# Dedup key layout (float32): pos(3) | color(3) | uv(2). Mirrors Vertex's own
+# equality semantics — glm vectors hold float32 components, so keys compare
+# at exactly the precision the per-vertex dedup always used.
+_KEY_WIDTH = 8
+
+
+def _corner_key_rows(material: Material) -> np.ndarray:
+    """
+    Pack one material's corner rows into an (n, 8) float32 dedup-key array.
+
+    pywavefront appends vertices to ``material.vertices`` in face order —
+    every triangle contributes its three corners as separate entries — so
+    row ``i`` corresponds to corner ``i`` of the index buffer. Fields are
+    sliced according to the material's ``vertex_format``; absent attributes
+    take the same defaults Vertex construction used (white color, uv
+    ``(0, 0)`` with v flipped).
+    """
+    fields = material.vertex_format.split("_")
+    stride = sum(_COMPONENTS[field] for field in fields)
+
+    flat = np.asarray(material.vertices, dtype=np.float32)
+    rows = flat.reshape(-1, stride)
+
+    # column ranges per field, in the order the format declares them
+    columns: dict[str, slice] = {}
+    cursor = 0
+    for field in fields:
+        size = _COMPONENTS[field]
+        columns[field] = slice(cursor, cursor + size)
+        cursor += size
+
+    keys = np.empty((rows.shape[0], _KEY_WIDTH), dtype=np.float32)
+    keys[:, 0:3] = rows[:, columns["V3F"]]
+
+    if "C3F" in columns:
+        keys[:, 3:6] = rows[:, columns["C3F"]]
+    else:
+        keys[:, 3:6] = 1.0
+
+    # OBJ uv origin is top-left; flip v to match the engine's convention.
+    # The flipped default (0, 0) is (0, 1).
+    if "T2F" in columns:
+        uv = rows[:, columns["T2F"]]
+        keys[:, 6] = uv[:, 0]
+        keys[:, 7] = 1.0 - uv[:, 1]
+    else:
+        keys[:, 6:8] = (0.0, 1.0)
+
+    return keys
 
 
 class Model:
@@ -35,43 +88,29 @@ class Model:
         """
         scene = pywavefront.Wavefront(str(path), create_materials=True)
 
-        vertices: list[Vertex] = []
-        unique_vertices: dict[Vertex, int] = {}
-        indices: list[int] = []
+        # all corner rows, in face order, concatenated across materials
+        key_rows = [_corner_key_rows(material) for material in scene.materials.values()]
+        keys = np.concatenate(key_rows)
 
-        for material in scene.materials.values():
-            fields = material.vertex_format.split("_")
-            stride = sum(_COMPONENTS[field] for field in fields)
+        # one sort over every corner yields both the unique rows and the
+        # mapping (inverse) from each corner to its unique row. A big mesh
+        # lists millions of corners; doing this with a per-corner dict
+        # lookup — where Vertex.__hash__ rebuilds an 8-float tuple every
+        # time — took 12.5 s on a 1.77M-triangle model, versus ~3 s here.
+        unique_keys, inverse = np.unique(keys, return_inverse=True, axis=0)
 
-            for start in range(0, len(material.vertices), stride):
-                attributes = {}
-                cursor = start
+        # Vertex objects are rebuilt only for the unique rows — usually far
+        # fewer than corners (the blade scan has 6x more corners than vertices)
+        vertices = [
+            Vertex(
+                glm.vec3(*row[0:3]),
+                glm.vec3(*row[3:6]),
+                glm.vec2(x=row[6], y=row[7]),
+            )
+            for row in unique_keys
+        ]
 
-                for field in fields:
-                    size = _COMPONENTS[field]
-                    attributes[field] = material.vertices[cursor : cursor + size]
-                    cursor += size
-
-                position = attributes["V3F"]
-                color = attributes.get("C3F", (1.0, 1.0, 1.0))
-                uv = attributes.get("T2F", (0.0, 0.0))
-
-                # OBJ uv origin is top-left; flip v to match the engine's convention
-                vertex = Vertex(
-                    glm.vec3(*position),
-                    glm.vec3(*color),
-                    glm.vec2(x=uv[0], y=1.0 - uv[1]),
-                )
-                vertex_index = unique_vertices.get(vertex)
-
-                if vertex_index is None:
-                    vertex_index = len(vertices)
-                    unique_vertices[vertex] = vertex_index
-                    vertices.append(vertex)
-
-                indices.append(vertex_index)
-
-        return cls(Mesh(vertices=vertices, indices=indices))
+        return cls(Mesh(vertices=vertices, indices=inverse.ravel().tolist()))
 
     @property
     def mesh(self) -> Mesh:

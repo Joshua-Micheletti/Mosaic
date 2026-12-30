@@ -20,9 +20,11 @@ class TestScene(Scene):
         # the Scene base keeps self._store / self._assets for us
         super().__init__(store, assets)
 
-        assets.register_model("room", important_directories["models"] / "viking_room.obj")
+        assets.register_model("room", important_directories["models"] / "blade.obj")
         assets.register_texture("viking", important_directories["textures"] / "viking_room.png")
         store.place("room", "viking", np.array([[0.0, 0.0, 0.0]], dtype=np.float32), name="room")
+        room = store.by_name("room")
+        room.scale = glm.vec3(0.01, 0.01, 0.01)
 
         self._time = 0.0
 
