@@ -70,6 +70,13 @@ code is heavily commented. Good foundations.
   `calculate_mip_levels`, and UBO packing would be cheap wins.
 - `Vertex` dedup uses exact float equality as hash keys — works today, fragile
   tomorrow; quantize or use a tolerance-based key if models get more complex.
+- `Model.from_file` parse floor on huge meshes (measured 2026-12-30 on the
+  1.77M-triangle blade): the per-corner dedup was vectorized with numpy
+  (12.5 s → ~3 s; identical output up to vertex renumbering), so the
+  remaining ~5 s is pywavefront's pure-Python OBJ parser — the floor for any
+  OBJ path. Only a custom vectorized OBJ reader (or pre-converting assets to
+  a numpy-friendly binary format) goes faster; revisit if load time becomes
+  a real problem at larger scales.
 - `requires-python >= 3.14` is very bleeding-edge; consider lowering to 3.12+
   unless a 3.14 feature is actually needed.
 - MSAA targets and depth now live inside `ScenePass` (the swapchain keeps
