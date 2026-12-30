@@ -14,7 +14,9 @@ The UBOs are split by how often they change (see ``ScenePass``):
   one buffer because they always change together (the camera moves every
   frame), per-image because several frames are in flight at once;
 * one **lights** UBO per swapchain image (binding 3) — the scene's
-  declared point lights, packed every frame (lights may move every frame).
+  declared point lights, packed every frame (lights may move every frame);
+* one **sky** UBO per swapchain image — the rotation-only view + projection
+  the sky pass draws its far-plane cube with (same layout as the camera's).
 
 Every struct here mirrors its Slang declaration byte for byte, and every
 field slot carries a real property — the vec3s are grouped so the trailing
@@ -101,6 +103,27 @@ class CameraUniformBuffer:
     One buffer because view and projection always change together (the
     camera owns both), so they share a single per-image upload. Only the
     vertex stage reads it — the flat shading model needs no eye position.
+    """
+
+    view: glm.mat4
+    proj: glm.mat4
+
+    def to_bytes(self) -> bytes:
+        """Pack into GPU readable bytes: 32 floats, column-major matrices first."""
+        return struct.pack("<32f", *_flatten(self.view), *_flatten(self.proj))
+
+
+@dataclass(slots=True)
+class SkyUniformBuffer:
+    """
+    Per-swapchain-image sky (binding 0): rotation-only view + projection = 128 bytes.
+
+    Same 128-byte layout as ``CameraUniformBuffer`` (view + projection, both
+    matrices read by the vertex stage only) — but the view matrix is the
+    camera's with its translation column zeroed: the skybox cube is drawn at
+    the far plane and must rotate with the camera yet never translate with
+    it, so a sky drawn "at infinity" stays put as the camera flies. The
+    SkyPass builds this from the camera every frame.
     """
 
     view: glm.mat4

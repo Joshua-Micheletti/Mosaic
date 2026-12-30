@@ -3,8 +3,11 @@ Vulkan pass that records the scene's draws.
 
 The scene's mesh/texture GPU uploads are *not* owned here: the renderer owns
 them (``SceneGpuAssets``) so they survive pass recreation and can be shared by
-every pass. This pass owns only the per-swapchain rendering state — pipeline,
-UBOs, descriptor sets, depth and MSAA targets.
+every pass. The frame's depth image and MSAA color targets are not owned here
+either: ``RenderTargets`` (renderer-owned) hands them to this pass and to the
+sibling passes (SkyPass, PresentTargets) that record against the same
+attachments. This pass owns only its own per-swapchain rendering state —
+pipeline, UBOs and descriptor sets.
 """
 
 from __future__ import annotations
@@ -35,7 +38,6 @@ from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
 from mosaic.engine.utils.vulkan.graphics_pipeline import create_graphics_pipeline
 from mosaic.engine.utils.vulkan.memory import create_buffer
 from mosaic.engine.utils.vulkan.shader import load_shader_module
-from mosaic.engine.utils.vulkan.texture import create_texture
 from mosaic.engine.utils.vulkan.transition_image_layout import (
     ImageLayoutTransition,
     transition_image_layout,
@@ -53,6 +55,7 @@ if TYPE_CHECKING:
     from mosaic.engine.core.light import Light
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
     from mosaic.engine.platform.backend.vulkan.vulkan_swapchain import VulkanSwapchain
+    from mosaic.engine.renderer.vulkan_renderer.render_targets import RenderTargets
     from mosaic.engine.renderer.vulkan_renderer.scene_gpu_assets import SceneGpuAssets
     from mosaic.engine.renderer.vulkan_renderer.vulkan_mesh import VulkanMesh
 
@@ -107,19 +110,16 @@ class ScenePass(RenderStage):
     _uploaded_model_versions: list[int]
     _gpu_assets: SceneGpuAssets
     _camera: Camera
-    _depth_image: vk.VkImage
-    _depth_image_view: vk.VkImageView
-    _depth_image_memory: vk.VkDeviceMemory
-    _depth_format: vk.VkFormat
-    _sample_count: vk.VkSampleCountFlagBits
-    _multisampled: bool
-    _multisampled_color_images: list[vk.VkImage]
-    _multisampled_image_views: list[vk.VkImageView]
+    # the frame's depth image and MSAA color targets — borrowed from the
+    # renderer's RenderTargets, shared with the sibling passes (SkyPass
+    # loads them, PresentTargets resolves/hands them over)
+    _targets: RenderTargets
 
     def __init__(
         self,
         device: VulkanDevice,
         swapchain: VulkanSwapchain,
+        targets: RenderTargets,
         store: EntityStore,
         registry: AssetRegistry,
         gpu_assets: SceneGpuAssets,
@@ -128,6 +128,11 @@ class ScenePass(RenderStage):
     ) -> None:
         self._device = device
         self._swapchain = swapchain
+        # the attachments are borrowed, not created here: the renderer owns
+        # them (RenderTargets) and hands the same set to every pass that
+        # records into them — the sky pass in particular must render into
+        # the exact images this pass fills (see render_targets.py)
+        self._targets = targets
         # the entity store, the registry its IDs resolve through, and its GPU
         # uploads are borrowed from the renderer and outlive this pass (they
         # survive swapchain recreation); the pass only owns the
@@ -141,21 +146,11 @@ class ScenePass(RenderStage):
         self._camera = camera
         self._lights = lights
 
-        # MSAA implementation lives in this pass: the swapchain only picks
-        # and exposes the sample count (it needs it to add TRANSFER_DST to
-        # the swapchain usage). At 1x the swapchain image is the color
-        # attachment; above 1x the scene renders into this pass's own
-        # multisampled targets, which are resolved into the swapchain image.
-        self._sample_count = swapchain.sample_count
-        self._multisampled = self._sample_count != vk.VkSampleCountFlagBits.VK_SAMPLE_COUNT_1_BIT
-
         # every GPU handle this pass allocates is registered here, so close()
         # can destroy them all in reverse registration order (the safe,
         # creation-inverse order) without a hand-written list
         self._gpu_objects = GpuObjects(device.device)
 
-        self._create_depth_resources()
-        self._create_multisampled_targets()
         self._create_descriptor_set_layout()
         self._create_graphics_pipeline()
         self._create_entity_ubos()
@@ -166,7 +161,7 @@ class ScenePass(RenderStage):
 
     @override
     def record(self, command_buffer: vk.VkCommandBuffer, image_index: int) -> None:
-        if self._multisampled:
+        if self._targets.multisampled:
             self._record_multisampled(command_buffer, image_index)
             return
 
@@ -193,7 +188,7 @@ class ScenePass(RenderStage):
         )
 
         rendering_attachment_info = vk.VkRenderingAttachmentInfo(
-            imageView=self._swapchain.swapchain_image_views[image_index],
+            imageView=self._targets.color_image_view(image_index),
             imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             loadOp=vk.VkAttachmentLoadOp.VK_ATTACHMENT_LOAD_OP_CLEAR,
             storeOp=vk.VkAttachmentStoreOp.VK_ATTACHMENT_STORE_OP_STORE,
@@ -201,10 +196,14 @@ class ScenePass(RenderStage):
         )
 
         depth_attachment_info = vk.VkRenderingAttachmentInfo(
-            imageView=self._depth_image_view,
+            imageView=self._targets.depth_image_view,
             imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
             loadOp=vk.VkAttachmentLoadOp.VK_ATTACHMENT_LOAD_OP_CLEAR,
-            storeOp=vk.VkAttachmentStoreOp.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            # STORE, not DONT_CARE: the sky pass records a second rendering
+            # instance that LOADs this depth buffer (its depth test against
+            # the scene). DONT_CARE would license the driver to discard the
+            # depth at vkCmdEndRendering, leaving the sky reading garbage
+            storeOp=vk.VkAttachmentStoreOp.VK_ATTACHMENT_STORE_OP_STORE,
             clearValue=clear_depth,
         )
 
@@ -226,20 +225,10 @@ class ScenePass(RenderStage):
         # finish the rendering commands
         self._device.device.vkCmdEndRendering(command_buffer)
 
-        # hand the finished image over to the presentation engine
-        transition_image_layout(
-            device=self._device.device,
-            command_buffer=command_buffer,
-            image=self._swapchain.swapchain_images[image_index],
-            transition=ImageLayoutTransition(
-                old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_NONE,
-                src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
-            ),
-        )
+        # the swapchain image is *not* handed to the presentation engine
+        # here: the sky pass records after this pass into the same
+        # attachments, and only once the frame is truly done can PresentTargets
+        # do the resolve (MSAA) and the PRESENT_SRC transition
 
     def _record_depth_transition(self, command_buffer: vk.VkCommandBuffer) -> None:
         """
@@ -255,7 +244,7 @@ class ScenePass(RenderStage):
         transition_image_layout(
             device=self._device.device,
             command_buffer=command_buffer,
-            image=self._depth_image,
+            image=self._targets.depth_image,
             transition=ImageLayoutTransition(
                 old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED,
                 new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
@@ -356,20 +345,18 @@ class ScenePass(RenderStage):
 
     def _record_multisampled(self, command_buffer: vk.VkCommandBuffer, image_index: int) -> None:
         """
-        Record the draw into the MSAA target and resolve it into the swapchain image.
+        Record the draw into this image's MSAA color target.
 
-        The resolve is recorded in the same command buffer, right before the
-        swapchain image is handed to the presentation engine — command-buffer
-        order is execution order, so the existing submit and semaphore flow
-        covers it without any extra synchronization.
+        The resolve and the presentation transition are *not* here: they
+        belong to PresentTargets, recorded after the sky pass (which draws
+        into the same attachments).
 
         Args:
             command_buffer (VkCommandBuffer): Command buffer being recorded.
             image_index (int): Index of the acquired swapchain image.
 
         """
-        msaa_image = self._multisampled_color_images[image_index]
-        swapchain_image = self._swapchain.swapchain_images[image_index]
+        msaa_image = self._targets.multisampled_color_images[image_index]
 
         # MSAA target: UNDEFINED -> ColorAttachmentOptimal; the rendering
         # instance clears it, so the previous content does not matter
@@ -395,7 +382,7 @@ class ScenePass(RenderStage):
         )
 
         rendering_attachment_info = vk.VkRenderingAttachmentInfo(
-            imageView=self._multisampled_image_views[image_index],
+            imageView=self._targets.color_image_view(image_index),
             imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             loadOp=vk.VkAttachmentLoadOp.VK_ATTACHMENT_LOAD_OP_CLEAR,
             storeOp=vk.VkAttachmentStoreOp.VK_ATTACHMENT_STORE_OP_STORE,
@@ -403,10 +390,12 @@ class ScenePass(RenderStage):
         )
 
         depth_attachment_info = vk.VkRenderingAttachmentInfo(
-            imageView=self._depth_image_view,
+            imageView=self._targets.depth_image_view,
             imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
             loadOp=vk.VkAttachmentLoadOp.VK_ATTACHMENT_LOAD_OP_CLEAR,
-            storeOp=vk.VkAttachmentStoreOp.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            # STORE, not DONT_CARE — see the 1x path's comment: the sky
+            # pass's rendering instance LOADs this depth buffer
+            storeOp=vk.VkAttachmentStoreOp.VK_ATTACHMENT_STORE_OP_STORE,
             clearValue=clear_depth,
         )
 
@@ -424,80 +413,9 @@ class ScenePass(RenderStage):
         self._record_draw(command_buffer, image_index)
         self._device.device.vkCmdEndRendering(command_buffer)
 
-        # MSAA target: ColorAttachmentOptimal -> TransferSrcOptimal so the
-        # resolve below can read the samples back
-        transition_image_layout(
-            device=self._device.device,
-            command_buffer=command_buffer,
-            image=msaa_image,
-            transition=ImageLayoutTransition(
-                old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_READ_BIT,
-                src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            ),
-        )
-
-        # swapchain image: UNDEFINED -> TransferDstOptimal (resolve destination)
-        transition_image_layout(
-            device=self._device.device,
-            command_buffer=command_buffer,
-            image=swapchain_image,
-            transition=ImageLayoutTransition(
-                old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED,
-                new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_NONE,
-                dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            ),
-        )
-
-        # resolve: average the N samples of the MSAA target into the
-        # single-sample swapchain image over the full extent
-        subresource = vk.VkImageSubresourceLayers(
-            aspectMask=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
-            mipLevel=0,
-            baseArrayLayer=0,
-            layerCount=1,
-        )
-        resolve = vk.VkImageResolve(
-            srcSubresource=subresource,
-            srcOffset=vk.VkOffset3D(x=0, y=0, z=0),
-            dstSubresource=subresource,
-            dstOffset=vk.VkOffset3D(x=0, y=0, z=0),
-            extent=vk.VkExtent3D(
-                width=self._swapchain.swapchain_extent.width,
-                height=self._swapchain.swapchain_extent.height,
-                depth=1,
-            ),
-        )
-        self._device.device.vkCmdResolveImage(
-            command_buffer,
-            msaa_image,
-            vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            swapchain_image,
-            vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            1,  # region count
-            pointer(resolve),
-        )
-
-        # hand the resolved image over to the presentation engine
-        transition_image_layout(
-            device=self._device.device,
-            command_buffer=command_buffer,
-            image=swapchain_image,
-            transition=ImageLayoutTransition(
-                old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_NONE,
-                src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
-            ),
-        )
+        # the MSAA target stays COLOR_ATTACHMENT_OPTIMAL: the sky pass
+        # records after this one into the same target, and PresentTargets
+        # (recorded last) transitions it to TRANSFER_SRC for the resolve
 
     @override
     def update(self, image_index: int) -> None:
@@ -594,79 +512,6 @@ class ScenePass(RenderStage):
         # registration order by the bag
         self._gpu_objects.close()
 
-    def _create_depth_resources(self) -> None:
-        # depth attachment matching the swapchain size, stored device-local
-        # since only the GPU ever reads it. The sample count must match the
-        # color attachment's — Vulkan requires equal attachment sample
-        # counts unless the (not guaranteed) mixed-attachment-samples
-        # feature is enabled, so MSAA drags the depth buffer along with it.
-        self._depth_format = self._device.find_supported_format(
-            candidates=[
-                vk.VkFormat.VK_FORMAT_D32_SFLOAT,
-                vk.VkFormat.VK_FORMAT_D24_UNORM_S8_UINT,
-                vk.VkFormat.VK_FORMAT_D32_SFLOAT_S8_UINT,
-            ],
-            tiling=vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
-            features=vk.VkFormatFeatureFlagBits.VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT,
-        )
-
-        self._depth_image, self._depth_image_view, self._depth_image_memory = create_texture(
-            self._device,
-            self._swapchain.swapchain_extent.width,
-            self._swapchain.swapchain_extent.height,
-            vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
-            vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-            vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            self._depth_format,
-            vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_DEPTH_BIT,
-            samples=self._sample_count,
-        )
-        # the bag destroys the view first, then the image, then frees the
-        # memory behind it — the order Vulkan requires for the unit
-        self._gpu_objects.add_image(
-            self._depth_image, self._depth_image_memory, view=self._depth_image_view
-        )
-
-    def _create_multisampled_targets(self) -> None:
-        """
-        Create the per-image MSAA color targets, or nothing when 1x.
-
-        One multisampled image (plus view and device-local memory) per
-        swapchain image: each acquired swapchain image resolves out of its
-        own MSAA target. At 1x the lists stay empty and the scene renders
-        straight into the swapchain images.
-        """
-        self._multisampled_color_images = []
-        self._multisampled_image_views = []
-        if not self._multisampled:
-            return
-
-        # logger.info("MSAA: rendering with %d samples per pixel", int(self._sample_count))
-
-        for _ in self._swapchain.swapchain_images:
-            # device-local: only the GPU ever reads or writes these targets.
-            # TRANSFER_SRC is required on the resolve *source* image
-            # (VUID-vkCmdResolveImage-srcImage-06762)
-            (image, image_view, memory) = create_texture(
-                self._device,
-                self._swapchain.swapchain_extent.width,
-                self._swapchain.swapchain_extent.height,
-                vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
-                vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-                | vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                self._swapchain.swapchain_format,
-                samples=self._sample_count,
-            )
-            self._multisampled_color_images.append(image)
-            self._multisampled_image_views.append(image_view)
-            # the bag unwinds each unit view -> image -> memory, the order
-            # Vulkan requires; registered after the depth unit, so the
-            # targets are destroyed before it (both are independent of the
-            # swapchain, and the pass is always closed before the backend
-            # tears the swapchain down)
-            self._gpu_objects.add_image(image, memory, view=image_view)
-
     def _create_descriptor_set_layout(self) -> None:
         # the bindings must match the shader's layout declarations:
         # binding 0 = entity UBO (matrix + material parameters — read by
@@ -754,9 +599,9 @@ class ScenePass(RenderStage):
             attributes=MESH_VERTEX_ATTRIBUTES,
             descriptor_set_layouts=(self._descriptor_set_layout,),
             color_formats=(self._swapchain.swapchain_format,),
-            depth_format=self._depth_format,
+            depth_format=self._targets.depth_format,
             # rasterization samples for MSAA (1 when anti-aliasing is off)
-            multisample=self._sample_count,
+            multisample=self._targets.sample_count,
         )
 
         # register the layout before the pipeline so the bag destroys the

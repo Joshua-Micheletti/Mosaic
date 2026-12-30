@@ -66,6 +66,10 @@ class Engine(Closable, Runnable):
                 # repacked into the scene pass's per-image lights UBO each
                 # frame (lights may move any frame)
                 self._scene.lights,
+                # the scene's sky: the registry name of its sky cubemap
+                # (None when the scene declares no sky); the renderer
+                # resolves it and the sky pass draws it after the scene
+                self._scene.sky_cubemap_name,
             )
         )
 

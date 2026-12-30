@@ -29,10 +29,21 @@ class TestScene(Scene):
     _LIGHT_ORBIT_DEGREES_PER_SECOND = 15.0
 
     def __init__(self, store: EntityStore, assets: AssetRegistry) -> None:
-        # the Scene base keeps self._store / self._assets for us
-        super().__init__(store, assets)
+        # the Scene base keeps self._store / self._assets for us; the sky
+        # cubemap is declared by name and registered below (the renderer
+        # resolves the name through the registry)
+        super().__init__(store, assets, sky_cubemap_name="sky")
 
-        assets.register_model("room", important_directories["models"] / "blade.obj")
+        # the placeholder skybox: six procedural gradient faces (+X, -X, +Y,
+        # -Y, +Z, -Z — the order register_cubemap expects) drawn by the sky
+        # pass behind the world
+        sky_dir = important_directories["textures"] / "skybox"
+        assets.register_cubemap(
+            "sky",
+            [sky_dir / f"{face}.png" for face in ("px", "nx", "py", "ny", "pz", "nz")],
+        )
+
+        assets.register_model("room", important_directories["models"] / "viking_room.obj")
         assets.register_texture("viking", important_directories["textures"] / "viking_room.png")
         # the material binds the albedo texture to shader parameters; for
         # now albedo is required (no untextured fallback until PBR)
@@ -43,8 +54,8 @@ class TestScene(Scene):
             np.array([[0.0, 0.0, 0.0]], dtype=np.float32),
             name="room",
         )
-        room = store.by_name("room")
-        room.scale = glm.vec3(0.01, 0.01, 0.01)
+        # room = store.by_name("room")
+        # room.scale = glm.vec3(0.01, 0.01, 0.01)
 
         # one warm point light: the shader's falloff is 1/(d²+1), so a
         # modest intensity suffices; cutoff is generous — the room fits

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, override
 
 import numpy as np
 
+from mosaic.engine.renderer.vulkan_renderer.vulkan_cubemap import VulkanCubemap
 from mosaic.engine.renderer.vulkan_renderer.vulkan_mesh import VulkanMesh
 from mosaic.engine.renderer.vulkan_renderer.vulkan_texture import VulkanTexture
 from mosaic.engine.utils.lifecycle.closable import Closable
@@ -45,6 +46,11 @@ class SceneGpuAssets(Closable):
 
     _mesh_uploads: dict[int, VulkanMesh]  # mesh ID -> upload
     _texture_uploads: dict[int, VulkanTexture]  # albedo texture ID -> upload
+    # cubemap ID -> upload: cubemaps are scene content the *pass* set needs
+    # (the sky), not entity resources, so they are not referenced through
+    # the store — every registered cubemap is uploaded, keyed by its
+    # registry ID like everything else
+    _cubemap_uploads: dict[int, VulkanCubemap]
     _draw_order: list[int]  # entity indices sorted by (mesh ID, albedo texture ID)
     # aligned with _draw_order: the record path is a plain list walk of
     # these two lists — no per-draw array indexing or hashing
@@ -81,6 +87,13 @@ class SceneGpuAssets(Closable):
             int(albedo_id): VulkanTexture(device, command_pool, registry.texture_at(int(albedo_id)))
             for albedo_id in np.unique(albedo_ids)
         }
+        # every registered cubemap is uploaded (cubemaps() is already in ID
+        # order, so enumerate is the ID) — unlike meshes/textures there is
+        # no reference set to dedup against: the registry *is* the list
+        self._cubemap_uploads = {
+            cubemap_id: VulkanCubemap(device, command_pool, cubemap)
+            for cubemap_id, cubemap in enumerate(registry.cubemaps())
+        }
 
         # static draw order: sort entity indices by (mesh ID, albedo texture
         # ID) so adjacent draws reuse the same vertex/index buffers and avoid
@@ -113,6 +126,10 @@ class SceneGpuAssets(Closable):
         """The GPU texture uploaded for this registry texture ID (descriptor sets)."""
         return self._texture_uploads[texture_id]
 
+    def cubemap_for(self, cubemap_id: int) -> VulkanCubemap:
+        """The GPU cubemap uploaded for this registry cubemap ID (the sky pass)."""
+        return self._cubemap_uploads[cubemap_id]
+
     @override
     def close(self) -> None:
         """Release every GPU upload owned by this asset set."""
@@ -120,3 +137,5 @@ class SceneGpuAssets(Closable):
             gpu_mesh.close()
         for gpu_texture in self._texture_uploads.values():
             gpu_texture.close()
+        for gpu_cubemap in self._cubemap_uploads.values():
+            gpu_cubemap.close()

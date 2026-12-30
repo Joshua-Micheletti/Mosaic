@@ -46,21 +46,35 @@ class Scene(ABC):
     Lights are scene data too: the scene declares them once via
     ``add_light`` (and may move them from ``update``); the renderer copies
     the list into the lights UBO every frame.
+
+    A scene may also declare a *sky*: the registry name of a cubemap the
+    renderer draws behind the world (see SkyPass). The name — never the
+    Cubemap itself — crosses into the renderer, which resolves it through
+    the registry; a scene with no sky passes None (the default).
     """
 
     _store: EntityStore
     _assets: AssetRegistry
     _lights: list[Light]
+    _sky_cubemap_name: str | None
 
-    def __init__(self, store: EntityStore, assets: AssetRegistry) -> None:
+    def __init__(
+        self, store: EntityStore, assets: AssetRegistry, sky_cubemap_name: str | None = None
+    ) -> None:
         self._store = store
         self._assets = assets
         self._lights = []
+        self._sky_cubemap_name = sky_cubemap_name
 
     @property
     def lights(self) -> list[Light]:
         """The scene's declared lights — the renderer borrows this list."""
         return self._lights
+
+    @property
+    def sky_cubemap_name(self) -> str | None:
+        """The registry name of the scene's sky cubemap, or None for no sky."""
+        return self._sky_cubemap_name
 
     def add_light(self, light: Light) -> None:
         """Declare a light source for the scene (appended, never copied)."""

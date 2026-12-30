@@ -8,8 +8,11 @@ import vulkan_py as vk
 
 from mosaic.engine.platform.backend.vulkan.vulkan_backend import DrawFrameStatus
 from mosaic.engine.renderer.render_driver import RenderDriver
+from mosaic.engine.renderer.vulkan_renderer.present_targets import PresentTargets
+from mosaic.engine.renderer.vulkan_renderer.render_targets import RenderTargets
 from mosaic.engine.renderer.vulkan_renderer.scene_gpu_assets import SceneGpuAssets
 from mosaic.engine.renderer.vulkan_renderer.scene_pass import ScenePass
+from mosaic.engine.renderer.vulkan_renderer.sky_pass import SkyPass
 from mosaic.engine.renderer.vulkan_renderer.vulkan_command_pool import VulkanCommandPool
 from mosaic.engine.utils.vulkan.debug import check
 
@@ -21,6 +24,7 @@ if TYPE_CHECKING:
     from mosaic.engine.core.entity.registry import AssetRegistry
     from mosaic.engine.core.light import Light
     from mosaic.engine.platform.backend.vulkan.vulkan_backend import VulkanBackend
+    from mosaic.engine.renderer.vulkan_renderer.vulkan_cubemap import VulkanCubemap
     from mosaic.engine.renderer.vulkan_renderer.vulkan_render_stage import RenderStage
 
 
@@ -34,6 +38,7 @@ class VulkanRenderer(RenderDriver):
         registry: AssetRegistry,
         camera: Camera,
         lights: Sequence[Light],
+        sky_cubemap_name: str | None = None,
     ) -> None:
         self._backend = backend
         self._command_pool = VulkanCommandPool(
@@ -60,18 +65,61 @@ class VulkanRenderer(RenderDriver):
         self._gpu_assets = SceneGpuAssets(
             store, registry, backend.device, self._command_pool.command_pool
         )
-        self._passes: list[RenderStage] = [
+        # the sky cubemap upload is resolved through the registry here (the
+        # scene declares it by name; see Scene.sky_cubemap_name) and then
+        # borrowed by the sky pass — it is scene content, uploaded once
+        self._sky_cubemap: VulkanCubemap | None = None
+        if sky_cubemap_name is not None:
+            cubemap_id = registry.cubemap_id(sky_cubemap_name)
+            self._sky_cubemap = self._gpu_assets.cubemap_for(cubemap_id)
+        # the frame's depth/MSAA attachments live here (renderer-owned,
+        # shared by every pass that records into them — see render_targets.py);
+        # they are extent-sized, so resize() rebuilds them with the passes
+        self._targets = RenderTargets(backend.device, backend.swapchain)
+        self._passes = self._build_passes()
+        self._record_command_buffers()
+
+    def _build_passes(self) -> list[RenderStage]:
+        """
+        Build the render-stage list for the current swapchain, in record order.
+
+        The order *is* the frame: the scene clears the attachments and draws
+        the world, the sky draws over whatever depth the world left visible
+        (same attachments, second rendering instance), and PresentTargets
+        resolves (MSAA) and hands the swapchain image to the presentation
+        engine. The sky pass exists only when the scene declared a sky.
+        """
+        passes: list[RenderStage] = [
             ScenePass(
-                backend.device,
-                backend.swapchain,
+                self._backend.device,
+                self._backend.swapchain,
+                self._targets,
                 self._store,
                 self._registry,
                 self._gpu_assets,
-                camera,
+                self._camera,
                 self._lights,
             )
         ]
-        self._record_command_buffers()
+        if self._sky_cubemap is not None:
+            passes.append(
+                SkyPass(
+                    self._backend.device,
+                    self._backend.swapchain,
+                    self._targets,
+                    self._camera,
+                    self._command_pool.command_pool,
+                    self._sky_cubemap,
+                )
+            )
+        passes.append(
+            PresentTargets(
+                self._backend.device,
+                self._backend.swapchain,
+                self._targets,
+            )
+        )
+        return passes
 
     @override
     def run(self) -> None:
@@ -88,11 +136,13 @@ class VulkanRenderer(RenderDriver):
         """Release renderer resources while the Vulkan device is alive."""
         self._backend.wait_idle()
         # reverse creation order: passes first (they record against the GPU
-        # assets), then the GPU asset uploads, then the command pool. The
+        # assets and the render targets), then the targets (the passes read
+        # them), then the GPU asset uploads, then the command pool. The
         # store and the registry are borrowed, not owned here — their owner
         # (Engine) releases them.
         for render_stage in reversed(self._passes):
             render_stage.close()
+        self._targets.close()
         self._gpu_assets.close()
         self._command_pool.close()
 
@@ -101,11 +151,13 @@ class VulkanRenderer(RenderDriver):
         """
         Rebuild everything that depends on the swapchain after a resize.
 
-        Tears the old command pool and passes down, recreates the swapchain
-        with the new extent, then builds a fresh pool and pass set and
-        re-records the command buffers. The GPU asset uploads are *not*
-        rebuilt: they depend only on the device, not the swapchain, so they
-        survive the resize untouched and the new passes draw against them.
+        Tears the old command pool, passes and render targets down, recreates
+        the swapchain with the new extent, then builds a fresh pool, targets
+        and pass set and re-records the command buffers. The GPU asset
+        uploads are *not* rebuilt: they depend only on the device, not the
+        swapchain, so they survive the resize untouched and the new passes
+        draw against them. The targets *are*: depth and MSAA images are sized
+        to the swapchain extent.
         """
         self._backend.wait_for_framebuffer()
         self._backend.wait_idle()
@@ -113,24 +165,19 @@ class VulkanRenderer(RenderDriver):
 
         for render_stage in reversed(self._passes):
             render_stage.close()
+        # the targets are closed with the passes' readers gone and before
+        # the swapchain they were sized against goes away
+        self._targets.close()
 
         self._backend.recreate_swapchain()
         self._command_pool = VulkanCommandPool(
             self._backend.device, len(self._backend.swapchain.swapchain_images)
         )
-        # the same store and GPU assets are reused: the new passes draw
-        # against the existing uploads, no re-upload
-        self._passes = [
-            ScenePass(
-                self._backend.device,
-                self._backend.swapchain,
-                self._store,
-                self._registry,
-                self._gpu_assets,
-                self._camera,
-                self._lights,
-            )
-        ]
+        # the same store and GPU assets (and the sky cubemap upload) are
+        # reused: the new passes draw against the existing uploads, no
+        # re-upload; the targets are rebuilt for the new extent
+        self._targets = RenderTargets(self._backend.device, self._backend.swapchain)
+        self._passes = self._build_passes()
 
         self._record_command_buffers()
 

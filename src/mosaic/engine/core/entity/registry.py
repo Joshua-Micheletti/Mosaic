@@ -32,9 +32,11 @@ from typing import TYPE_CHECKING
 from pyglm import glm
 
 from mosaic.engine.renderer.assets.cache import ModelCache, TextureCache
+from mosaic.engine.renderer.assets.cubemap import Cubemap
 from mosaic.engine.renderer.assets.material import Material
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from mosaic.engine.renderer.assets.mesh import Mesh
@@ -62,6 +64,11 @@ class AssetRegistry:
     _texture_resources: list[Texture]
     _material_names: dict[str, int]
     _material_resources: list[Material]
+    # cubemaps follow the same ID space as everything above — an ID is the
+    # cubemap's position in this list. The faces themselves live in the
+    # texture cache (shared with plain textures, loaded once per file).
+    _cubemap_names: dict[str, int]
+    _cubemap_resources: list[Cubemap]
 
     def __init__(self) -> None:
         self._model_cache = ModelCache()
@@ -72,6 +79,8 @@ class AssetRegistry:
         self._texture_resources = []
         self._material_names = {}
         self._material_resources = []
+        self._cubemap_names = {}
+        self._cubemap_resources = []
 
     def register_model(self, name: str, path: Path) -> int:
         """
@@ -154,6 +163,26 @@ class AssetRegistry:
         self._material_names[name] = resource_id
         return resource_id
 
+    def register_cubemap(self, name: str, face_paths: Sequence[Path]) -> int:
+        """
+        Register a cubemap under `name` and return its integer ID.
+
+        `face_paths` are the six face images in cube order (+X, -X, +Y,
+        -Y, +Z, -Z) — the order the GPU's direction-to-face math expects.
+        Each face loads through the shared texture cache (one loaded image
+        per file, same as plain textures), and the faces must share one
+        size (a cubemap is a single GPU image with six layers).
+        """
+        if name in self._cubemap_names:
+            error = f"a cubemap is already registered under the ID {name!r}"
+            raise ValueError(error)
+        faces = [self._texture_cache.get(path) for path in face_paths]
+        cubemap = Cubemap(faces)
+        self._cubemap_resources.append(cubemap)
+        resource_id = len(self._cubemap_resources) - 1
+        self._cubemap_names[name] = resource_id
+        return resource_id
+
     def mesh_id(self, name: str) -> int:
         """
         The interned integer ID registered under `name`.
@@ -194,6 +223,32 @@ class AssetRegistry:
     def material(self, name: str) -> Material:
         """The Material registered under `name` (see `mesh`)."""
         return self._material_resources[self.material_id(name)]
+
+    def cubemap_id(self, name: str) -> int:
+        """The interned cubemap ID registered under `name` (see `mesh_id`)."""
+        resource_id = self._cubemap_names.get(name)
+        if resource_id is None:
+            error = f"no cubemap is registered under the ID {name!r}"
+            raise ValueError(error)
+        return resource_id
+
+    def cubemap(self, name: str) -> Cubemap:
+        """The Cubemap registered under `name` (see `mesh`)."""
+        return self._cubemap_resources[self.cubemap_id(name)]
+
+    def cubemap_at(self, resource_id: int) -> Cubemap:
+        """The Cubemap behind an interned integer ID (see `mesh_at`)."""
+        return self._cubemap_resources[resource_id]
+
+    def cubemaps(self) -> Sequence[Cubemap]:
+        """
+        Every registered cubemap, in ID order.
+
+        The renderer uploads all of them (SceneGpuAssets), the same way it
+        uploads every mesh and texture it is handed — the registry is the
+        resource table, not a per-scene view of it.
+        """
+        return self._cubemap_resources
 
     def mesh_at(self, resource_id: int) -> Mesh:
         """The Mesh behind an interned integer ID (the renderer's lookup)."""
