@@ -32,10 +32,11 @@ arguments are exactly what a scene file would carry.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import numpy as np
 
+from mosaic.engine.core.scene.scene import Scene
 from mosaic.engine.utils.path_utils import important_directories
 
 if TYPE_CHECKING:
@@ -91,7 +92,7 @@ def _grid_positions() -> np.ndarray:
     return np.stack((x, y, z), axis=1)
 
 
-class DemoScene:
+class DemoScene(Scene):
     """
     The grid's starting state and its per-frame animation.
 
@@ -111,7 +112,6 @@ class DemoScene:
     motion parameters arrives with runtime add/remove (REVIEW item 6).
     """
 
-    _store: EntityStore
     # per-entity motion parameters — the scene's private knowledge of
     # *how* things move; the store only ever sees the state they produce
     # (zero ⇒ the entity never moves)
@@ -125,7 +125,8 @@ class DemoScene:
     _time: float
 
     def __init__(self, store: EntityStore, assets: AssetRegistry) -> None:
-        self._store = store
+        # the Scene base keeps self._store / self._assets for us
+        super().__init__(store, assets)
 
         # the starting situation, in declaration order: name the files
         # under readable IDs (the registry — engine-owned — loads them),
@@ -155,6 +156,7 @@ class DemoScene:
         self._pulse_phase = np.where(animated, variation * math.tau, 0.0)
         self._time = 0.0
 
+    @override
     def update(self, dt: float) -> None:
         """
         Advance every entity's motion by `dt` seconds — and nothing else.

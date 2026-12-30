@@ -50,6 +50,8 @@ exclude = [
     "venv",
     "build",
     "dist",
+    # AGENTS.md mandates scratch files live here; they must not trip the gate
+    "agent-temp",
 ]
 
 [tool.ruff.lint]

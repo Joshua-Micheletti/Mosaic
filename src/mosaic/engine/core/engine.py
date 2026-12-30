@@ -2,20 +2,24 @@
 
 import logging
 import time
-from typing import override
+from typing import TYPE_CHECKING, override
 
 from pyglm import glm
 
 from mosaic.engine.core.camera.camera import Camera
 from mosaic.engine.core.entity.entity_store import EntityStore
 from mosaic.engine.core.entity.registry import AssetRegistry
-from mosaic.engine.core.scene.demo_scene import DemoScene
+from mosaic.engine.core.scene.test_scene import TestScene
 from mosaic.engine.platform.input.input import Key
 from mosaic.engine.platform.platform import Platform
 from mosaic.engine.renderer.renderer import Renderer
 from mosaic.engine.renderer.vulkan_renderer.vulkan_renderer import VulkanRenderer
 from mosaic.engine.utils.lifecycle.closable import Closable
 from mosaic.engine.utils.lifecycle.runnable import Runnable
+
+if TYPE_CHECKING:
+    # annotation-only: the engine talks to whatever Scene subclass it builds
+    from mosaic.engine.core.scene.scene import Scene
 
 logger = logging.getLogger(__name__)
 
@@ -31,12 +35,14 @@ class Engine(Closable, Runnable):
         # entity's transform state, resource IDs and packed matrices. The
         # renderer borrows the store and the registry — a future backend
         # consumes the same data (API-agnostic assets, no backend types).
-        # All scene-side logic lives in DemoScene (core/scene/demo_scene.py): it
-        # describes the starting situation and writes new state each frame;
-        # the engine only hands it the elapsed time
+        # All scene-side logic lives behind the Scene ABC
+        # (core/scene/scene.py): a scene describes the starting situation
+        # and writes new state each frame; the engine only hands it the
+        # elapsed time. Swap the concrete scene here (TestScene while the
+        # authoring API is being exercised, DemoScene for the grid).
         self._assets = AssetRegistry()
         self._store = EntityStore(self._assets)
-        self._demo_scene = DemoScene(self._store, self._assets)
+        self._scene: Scene = TestScene(self._store, self._assets)
         # the composition layer owns the camera too: it is backend-agnostic
         # state (orientation + view/projection matrices), borrowed by the
         # renderer and read by the scene pass each frame. The initial
@@ -97,7 +103,7 @@ class Engine(Closable, Runnable):
             # advance the scene's simulation — it only writes the new
             # transform state — then let the entity store diff that state
             # against what the GPU last saw and publish only what changed
-            self._demo_scene.update(dt)
+            self._scene.update(dt)
             self._store.sync()
 
             # self._log_input_edges()

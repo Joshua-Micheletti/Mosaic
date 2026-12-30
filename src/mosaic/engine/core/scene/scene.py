@@ -1,0 +1,68 @@
+"""
+Scene — the contract every scene implements (see scene-ownership.md).
+
+A scene describes two things and nothing else:
+
+* the *starting situation* — in its constructor, under the registry's
+  readable resource IDs, one ``EntityStore.place`` call puts the entities
+  in the world;
+* the *per-frame motion* — ``update(dt)`` writes each entity's new
+  transform state (absolute values, oscillating around the store's rest
+  anchors) and stops there.
+
+Everything downstream — which entities changed, how their model matrices
+get composed, what the GPU sees — is the entity store's job: it owns all
+entity data and diffs the state the scene wrote against what the GPU last
+saw. A scene never marks anything dirty and never talks to the GPU.
+
+This ABC is a pure interface — not the old data-owning ``Scene`` class
+the ownership rework deleted. It fixes the constructor contract (a store
+and the asset registry) and the per-frame ``update(dt)`` the Engine calls
+once per frame; everything else (motion parameters, scene files, future
+scripting) stays the scene's private business.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from mosaic.engine.core.entity.entity_store import EntityStore
+    from mosaic.engine.core.entity.registry import AssetRegistry
+
+
+class Scene(ABC):
+    """
+    Base class of every scene: the constructor contract plus update(dt).
+
+    Subclasses receive the store as ``self._store`` — the single owner of
+    entity data (state arrays, resource IDs, packed matrices) — and keep
+    everything simulation-specific (motion parameters, timers) private to
+    themselves. ``assets`` is the registry they register their files under
+    before placing anything; it is kept for scenes that need it later.
+    """
+
+    _store: EntityStore
+    _assets: AssetRegistry
+
+    def __init__(self, store: EntityStore, assets: AssetRegistry) -> None:
+        self._store = store
+        self._assets = assets
+
+    @abstractmethod
+    def update(self, dt: float) -> None:
+        """
+        Advance the scene's simulation by ``dt`` seconds — writes state, nothing else.
+
+        The contract implementations follow:
+
+        * write *absolute* transform state through the store's arrays (or
+          through EntityHandles) — never deltas against hidden memory and
+          never dirty flags;
+        * a zero ``dt`` may return early: unchanged state means the
+          store's next diff comes back empty and nothing is published;
+        * touch neither the GPU nor the registry — the store's ``sync()``
+          (called by the engine right after ``update``) picks up whatever
+          changed, from any source.
+        """

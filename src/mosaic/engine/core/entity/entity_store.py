@@ -97,6 +97,11 @@ class EntityStore:
     # interned registry IDs — what each entity draws (see AssetRegistry)
     _mesh_ids: np.ndarray  # (N,) int32
     _texture_ids: np.ndarray  # (N,) int32
+    # optional names — the human face of entity identity: name -> row and
+    # row -> name, kept in lockstep. Naming is authoring sugar (by_name /
+    # rename); every mechanism below still speaks in rows
+    _names: dict[str, int]
+    _entity_names: dict[int, str]
     # the state the GPU was last given — the reference side of the diff
     _last_position: np.ndarray
     _last_rotation: np.ndarray
@@ -117,6 +122,8 @@ class EntityStore:
         self._rest_scale = np.zeros((0, 3), dtype=np.float32)
         self._mesh_ids = np.zeros((0,), dtype=np.int32)
         self._texture_ids = np.zeros((0,), dtype=np.int32)
+        self._names = {}
+        self._entity_names = {}
         self._last_position = self._position.copy()
         self._last_rotation = self._rotation.copy()
         self._last_scale = self._scale.copy()
@@ -186,6 +193,7 @@ class EntityStore:
         positions: np.ndarray,
         rotation: glm.mat4 | np.ndarray | None = None,
         scale: glm.vec3 | np.ndarray | None = None,
+        name: str | None = None,
     ) -> None:
         """
         Place a batch of entities under registered resource IDs.
@@ -198,6 +206,10 @@ class EntityStore:
         packed buffer must always hold a valid matrix for every entity,
         including the ones that never move and would never be recomposed
         by a later sync.
+
+        `name` optionally gives the placed entity a human-readable identity
+        (single-entity batches only — see by_name/rename); it is pure
+        authoring sugar, the row index remains the entity's real identity.
 
         Build-time authoring: the renderer sizes its UBOs and descriptor
         sets from the entity count when the pass is created, so placement
@@ -214,6 +226,13 @@ class EntityStore:
             raise ValueError(error)
         count = positions.shape[0]
         start = len(self._position)
+
+        # a name identifies ONE entity: on a batch of n it would leave
+        # n-1 rows unreachable by it — fail loudly here (same rule as a
+        # typo'd resource ID), before any array grows
+        if name is not None and count != 1:
+            error = f"a name must identify a single entity, got a batch of {count}"
+            raise ValueError(error)
 
         # resolve the IDs once for the batch — a typo'd ID fails here,
         # loudly, never silently at draw time
@@ -249,6 +268,9 @@ class EntityStore:
         np.copyto(self._last_rotation[start:], self._rotation[start:])
         np.copyto(self._last_scale[start:], self._scale[start:])
 
+        if name is not None:
+            self._register_name(start, name)
+
     def entity(self, index: int) -> EntityHandle:
         """
         Get a handle for one entity, for targeted per-entity updates.
@@ -261,6 +283,52 @@ class EntityStore:
         """
         self._check_entity_index(index)
         return EntityHandle(self, index)
+
+    def by_name(self, name: str) -> EntityHandle:
+        """
+        Get the handle of the entity placed under `name` (see place/rename).
+
+        Pure lookup sugar: names resolve to the row the entity always
+        occupied, and the returned handle is indistinguishable from the
+        one entity() gives — "move the house" and "move row 0" are the
+        same write. Unknown names raise (listing what is known) rather
+        than returning None, so a typo fails at the call site.
+        """
+        index = self._names.get(name)
+        if index is None:
+            known = ", ".join(sorted(self._names)) or "(none)"
+            error = f"no entity named {name!r} (known names: {known})"
+            raise KeyError(error)
+        return EntityHandle(self, index)
+
+    def rename(self, index: int, name: str) -> None:
+        """
+        Give the entity at `index` the name `name` (replacing any it held).
+
+        The row is unaffected — only the name table changes — so handles
+        and descriptor slots keep working mid-scene.
+        """
+        self._check_entity_index(index)
+        self._register_name(index, name)
+
+    def _register_name(self, index: int, name: str) -> None:
+        """
+        Bind `name` to `index`, dropping whatever name the row held before.
+
+        Both maps are updated together (name -> row for by_name, row ->
+        name so rename can find and retire the old entry). A name already
+        held by *another* row raises — silent rebinding would leave two
+        authors believing they moved the same entity.
+        """
+        other = self._names.get(name)
+        if other is not None and other != index:
+            error = f"entity {other} already holds the name {name!r}"
+            raise ValueError(error)
+        old = self._entity_names.pop(index, None)
+        if old is not None:
+            del self._names[old]
+        self._names[name] = index
+        self._entity_names[index] = name
 
     def set_translation(self, index: int, value: glm.vec3) -> None:
         """
