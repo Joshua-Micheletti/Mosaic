@@ -6,12 +6,12 @@ from typing import override
 
 from pyglm import glm
 
-from mosaic.engine.core.camera import Camera
-from mosaic.engine.core.demo_scene import DemoScene
-from mosaic.engine.core.transform_sync import TransformSync
+from mosaic.engine.core.camera.camera import Camera
+from mosaic.engine.core.entity.entity_store import EntityStore
+from mosaic.engine.core.entity.registry import AssetRegistry
+from mosaic.engine.core.scene.demo_scene import DemoScene
 from mosaic.engine.platform.input.input import Key
 from mosaic.engine.platform.platform import Platform
-from mosaic.engine.renderer.assets.cache import ModelCache, TextureCache
 from mosaic.engine.renderer.renderer import Renderer
 from mosaic.engine.renderer.vulkan_renderer.vulkan_renderer import VulkanRenderer
 from mosaic.engine.utils.lifecycle.closable import Closable
@@ -25,22 +25,18 @@ class Engine(Closable, Runnable):
 
     def __init__(self) -> None:
         self._platform = Platform()
-        # the composition layer owns the asset caches and the scene: the
-        # scene is API-agnostic content data (no backend types), so the
-        # demo scene builder receives the caches and its `Scene` is
-        # borrowed by the renderer — a future backend's renderer consumes
-        # the same scene (see multi-mesh-rendering.md §5). All scene-side
-        # logic lives in DemoScene (core/demo_scene.py); the engine only
-        # hands it the elapsed time each frame
-        self._model_cache = ModelCache()
-        self._texture_cache = TextureCache()
-        self._demo_scene = DemoScene(self._model_cache, self._texture_cache)
-        # the sync layer is the "someone else" that turns the scene's state
-        # changes into GPU uploads: it diffs the transform state against
-        # what the GPU last saw and recomposes only what changed (see
-        # core/transform_sync.py). The scene simulation never marks
-        # anything dirty — that bookkeeping lives entirely here.
-        self._transform_sync = TransformSync(self._demo_scene)
+        # the composition layer owns the resource table and the entity data
+        # (see scene-ownership.md): the registry interns the scene's
+        # string IDs (files → IDs → assets), and the store owns every
+        # entity's transform state, resource IDs and packed matrices. The
+        # renderer borrows the store and the registry — a future backend
+        # consumes the same data (API-agnostic assets, no backend types).
+        # All scene-side logic lives in DemoScene (core/scene/demo_scene.py): it
+        # describes the starting situation and writes new state each frame;
+        # the engine only hands it the elapsed time
+        self._assets = AssetRegistry()
+        self._store = EntityStore(self._assets)
+        self._demo_scene = DemoScene(self._store, self._assets)
         # the composition layer owns the camera too: it is backend-agnostic
         # state (orientation + view/projection matrices), borrowed by the
         # renderer and read by the scene pass each frame. The initial
@@ -55,7 +51,7 @@ class Engine(Closable, Runnable):
         self._cursor_grabbed = True
         self._platform.window.set_cursor_grabbed(True)
         self._renderer = Renderer(
-            driver=VulkanRenderer(self._platform.backend, self._demo_scene.scene, self._camera)
+            driver=VulkanRenderer(self._platform.backend, self._store, self._assets, self._camera)
         )
 
     @override
@@ -99,10 +95,10 @@ class Engine(Closable, Runnable):
             self._camera.update(self._platform.input, dt, mouse_look=self._cursor_grabbed)
 
             # advance the scene's simulation — it only writes the new
-            # transform state — then let the sync layer diff that state
+            # transform state — then let the entity store diff that state
             # against what the GPU last saw and publish only what changed
             self._demo_scene.update(dt)
-            self._transform_sync.sync()
+            self._store.sync()
 
             # self._log_input_edges()
 
@@ -116,7 +112,8 @@ class Engine(Closable, Runnable):
     def close(self) -> None:
         """Close the engine and clean up resources."""
         self._renderer.close()
-        # the engine owns the CPU-side textures (via the cache): release
-        # their pixel data now that the renderer (and its passes) are gone
-        self._texture_cache.close()
+        # the engine owns the CPU-side textures (via the registry's cache):
+        # release their pixel data now that the renderer (and its passes)
+        # are gone
+        self._assets.close()
         self._platform.close()

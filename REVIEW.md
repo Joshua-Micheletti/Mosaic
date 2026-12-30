@@ -38,25 +38,29 @@ code is heavily commented. Good foundations.
    (`core/camera.py`, 2026-12-29); compute shader support is still pending.
    Do not start before those exist; the simple re-record approach covers
    culling in the meantime.
-5. **`id()`-keyed dedup requires CPU assets to stay alive** — `SceneGpuAssets`
-   deduplicates GPU uploads with `id(mesh)`/`id(texture)` keys. That is only
-   sound while every keyed object is kept alive (today the caches hold strong
-   references for the whole run). If assets are ever unloaded (streaming,
-   level transitions), a freed object's address can be reused by a new one
-   and the dedup would silently bind the wrong GPU resource. When a dynamic
-   asset system is added, preserve the invariant or replace identity keys
-   with an explicit live-aset registry in the same change.
-6. **Runtime entity add/remove + data-driven scenes (future, 2026-12-29)** —
-   the object-style authoring façade (`DemoScene.create_entity`/`entity` →
-   `EntityHandle`, `core/entity_handle.py`) is build-time only: the renderer
-   sizes UBOs and descriptor sets from the entity count when the pass is
-   created, and `TransformSync` holds the state arrays by reference. Dynamic
-   add/remove needs: GPU buffer/descriptor growth (or a capacity cap with a
-   free list), handle invalidation on removal (generation counter or
-   swap-remove bookkeeping), and sync re-sizing. Per-entity motion setters
-   (created entities start static — zero motion parameters) and the scene-
-   file loader arrive with the same work; the arrays `EntityHandle` writes
-   are exactly what a scene file would carry.
+5. **`id()`-keyed dedup requires CPU assets to stay alive** — **resolved
+   2026-12-30** by the scene-ownership rework (`scene-ownership.md`):
+   `AssetRegistry` (`core/entity/registry.py`) interns string IDs into
+   dense int32 ids once at registration, and `SceneGpuAssets` keys its
+   uploads by those int ids — identity no longer rides on object
+   addresses, so address reuse cannot silently bind the wrong GPU
+   resource. A future dynamic-asset system adds eviction to the registry
+   (the int id stays stable; only the loaded resource behind it changes).
+6. **Runtime entity add/remove + data-driven scenes (future)** — entity
+   data now lives in `EntityStore` (`core/entity/entity_store.py`, 2026-12-30),
+   which can already *grow* CPU-side (`_grow` reallocates every parallel
+   array; `place()` uses it for any row count, one row included — a
+   per-entity `create_entity` was removed as dead code in the same
+   rework). What remains is the GPU side and removal: the renderer sizes
+   UBOs and descriptor sets from the entity count when the pass is
+   created, so runtime add needs buffer/descriptor growth (or a capacity
+   cap with a free list), and runtime removal needs handle invalidation
+   (generation counter or swap-remove bookkeeping) — plus growing the
+   scene's motion parameters in lockstep, which is why authoring entry
+   points for single entities will live with the scene. The scene-file
+   loader arrives with the same work — `EntityStore.place()`'s arguments
+   (string resource ids + batched positions/rotation/scale) are exactly
+   what a scene file would carry.
 
 ## Smaller polish
 
@@ -97,6 +101,33 @@ polish — all quick-fix bugs and the pass split are done.
 
 Verified with ruff + ty (+ engine launch for runtime changes); most on
 2026-12-28:
+
+- **Scene-ownership rework (2026-12-30):** implemented per
+  `scene-ownership.md` (approved plan) — the scene/renderer boundary was
+  reorganized into three roles. `AssetRegistry` (`core/entity/registry.py`)
+  owns loading and interns string IDs into dense int32 ids once (resolves
+  the `id()`-dedup hazard, item 5; duplicate ids and typo'd lookups fail
+  loudly at registration/placement). `EntityStore` (`core/entity/entity_store.py`,
+  replacing `TransformSync`) is the single owner of all entity data —
+  position/rotation/scale plus rest anchors plus int32 mesh/texture ids —
+  and composes them directly into a packed (N, 16) column-major buffer
+  whose version counter *is* the publication: `ScenePass` bulk-copies it
+  per swapchain image only when the version changed (per-image version
+  tracking replaces the consume-once blob channel and fixes its latent
+  staleness bug). `DemoScene` is now lean — registration plus one
+  `place()` for the starting situation, and `update(dt)` writing absolute
+  state; the store diffs, composes only dirty rows, and publishes.
+  `EntityHandle` retargeted at the store (handle writes move state and
+  rest anchor together). Deleted: `renderer/assets/scene.py` and
+  `core/transform_sync.py`. Verified: ruff + ty clean; 24 CPU-side checks
+  against independent references (composition math, diff→sync
+  propagation, dirty-row-only recompose, anchor invariants, bounds and
+  ID error paths, `place()` growth); engine launch at 100k entities
+  logging "Scene: 100000 entities, 1 unique meshes, 1 unique textures".
+  (A per-entity `DemoScene.create_entity` that shipped with the rework
+  was later removed as dead code — nothing called it; single-entity
+  creation is `place()` with one row, and per-entity authoring with
+  motion parameters returns with item 6.)
 
 - **Multi-mesh rendering (2026-12-29):** implemented per
   `multi-mesh-rendering.md` (since removed) — `ScenePass` now draws a list of entities from

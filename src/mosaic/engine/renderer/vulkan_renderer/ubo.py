@@ -3,9 +3,10 @@ Uniform buffer objects shared by render stages.
 
 The UBOs are split by how often they change (see ``ScenePass``):
 
-* one **model** UBO per entity (binding 0) — a single mat4, rewritten only
-  when the entity's model matrix is assigned (the dirty flag on
-  ``SceneEntity``), so a static scene uploads them once and never again;
+* one **model** UBO slice per entity (binding 0) — a single mat4, copied
+  from ``EntityStore``'s packed buffer only when the store's version
+  counter changed (the store recomposes just the entities that moved),
+  so a static scene uploads them once and never again;
 * one **camera** UBO per swapchain image (binding 1) — view and projection
   bundled into a single buffer because they always change together (the
   camera moves every frame, so packing them separately would only add an

@@ -56,10 +56,18 @@ src/mosaic/
   shaders/                       Slang sources + compile.py (compiles to .spv)
   engine/
     core/                        Application (lifecycle/teardown), Engine (main loop),
-                                 Camera (fly camera: yaw/pitch, view/projection matrices),
-                                 DemoScene (demo grid builder + per-entity motion
-                                 animation — the scene logic's home until
-                                 data-driven scenes land)
+                                 camera/ (Camera: fly camera — yaw/pitch,
+                                 view/projection matrices),
+                                 entity/ (EntityStore — single owner of all
+                                 entity data: state + rest anchors + int32
+                                 resource ids; diffs, composes into a packed
+                                 matrix buffer, publishes via version counter;
+                                 EntityHandle — per-entity authoring façade;
+                                 AssetRegistry — string IDs interned to dense
+                                 int32 ids, owns the asset caches),
+                                 scene/ (DemoScene — the starting situation +
+                                 per-frame motion; lean by design, see
+                                 scene-ownership.md)
     platform/
       platform.py                façade: GLFW init, window, Vulkan backend; owns close()
       window/                    Window abstraction + glfw_window (CLIENT_API = NO_API,
@@ -73,7 +81,8 @@ src/mosaic/
       renderer.py                Renderer (wraps driver, attaches @measure)
       render_driver.py           RenderDriver abstraction
       assets/                    API-agnostic asset data: Vertex, Mesh, Model,
-                                 Texture (no GPU handles — multi-backend)
+                                 Texture (no GPU handles — multi-backend);
+                                 AssetRegistry lives in core/entity/
       vulkan_renderer/           VulkanRenderer + per-pass classes
         scene_pass.py            ScenePass: assets, UBOs, descriptors, depth,
                                  draw recording

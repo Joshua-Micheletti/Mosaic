@@ -14,36 +14,42 @@ from mosaic.engine.renderer.vulkan_renderer.vulkan_command_pool import VulkanCom
 from mosaic.engine.utils.vulkan.debug import check
 
 if TYPE_CHECKING:
-    from mosaic.engine.core.camera import Camera
+    from mosaic.engine.core.camera.camera import Camera
+    from mosaic.engine.core.entity.entity_store import EntityStore
+    from mosaic.engine.core.entity.registry import AssetRegistry
     from mosaic.engine.platform.backend.vulkan.vulkan_backend import VulkanBackend
-    from mosaic.engine.renderer.assets.scene import Scene
     from mosaic.engine.renderer.vulkan_renderer.vulkan_render_stage import RenderStage
 
 
 class VulkanRenderer(RenderDriver):
     """Record configured render stages and ask the backend to present each frame."""
 
-    def __init__(self, backend: VulkanBackend, scene: Scene, camera: Camera) -> None:
+    def __init__(
+        self, backend: VulkanBackend, store: EntityStore, registry: AssetRegistry, camera: Camera
+    ) -> None:
         self._backend = backend
         self._command_pool = VulkanCommandPool(
             backend.device, len(backend.swapchain.swapchain_images)
         )
-        # the scene is borrowed from the composition layer (Engine), not
-        # built here: it is API-agnostic content data and must survive pass
-        # recreation (see multi-mesh-rendering.md §5/§6)
-        self._scene = scene
+        # the entity store and the resource table are borrowed from the
+        # composition layer (Engine), not built here: they are API-agnostic
+        # data (no backend types) and must survive pass recreation (see
+        # scene-ownership.md)
+        self._store = store
         # the camera is borrowed from the Engine the same way: backend-agnostic
         # state (orientation + view/projection matrices) that the passes read
         # each frame in update() — no shader changes, the UBO already carries
         # view/proj per draw
         self._camera = camera
-        # the GPU uploads of the scene's meshes/textures are owned here, not
-        # by the passes: they depend only on the device, so they survive pass
-        # recreation (resize) instead of being re-uploaded, and every pass
-        # drawing the scene shares them (see SceneGpuAssets)
-        self._gpu_assets = SceneGpuAssets(scene, backend.device, self._command_pool.command_pool)
+        # the GPU uploads of the referenced meshes/textures are owned here,
+        # not by the passes: they depend only on the device, so they survive
+        # pass recreation (resize) instead of being re-uploaded, and every
+        # pass drawing the scene shares them (see SceneGpuAssets)
+        self._gpu_assets = SceneGpuAssets(
+            store, registry, backend.device, self._command_pool.command_pool
+        )
         self._passes: list[RenderStage] = [
-            ScenePass(backend.device, backend.swapchain, self._scene, self._gpu_assets, camera)
+            ScenePass(backend.device, backend.swapchain, self._store, self._gpu_assets, camera)
         ]
         self._record_command_buffers()
 
@@ -63,8 +69,8 @@ class VulkanRenderer(RenderDriver):
         self._backend.wait_idle()
         # reverse creation order: passes first (they record against the GPU
         # assets), then the GPU asset uploads, then the command pool. The
-        # scene and its CPU-side assets are borrowed, not owned here — their
-        # owner (Engine) releases them.
+        # store and the registry are borrowed, not owned here — their owner
+        # (Engine) releases them.
         for render_stage in reversed(self._passes):
             render_stage.close()
         self._gpu_assets.close()
@@ -92,13 +98,13 @@ class VulkanRenderer(RenderDriver):
         self._command_pool = VulkanCommandPool(
             self._backend.device, len(self._backend.swapchain.swapchain_images)
         )
-        # the same scene and GPU assets are reused: the new passes draw
+        # the same store and GPU assets are reused: the new passes draw
         # against the existing uploads, no re-upload
         self._passes = [
             ScenePass(
                 self._backend.device,
                 self._backend.swapchain,
-                self._scene,
+                self._store,
                 self._gpu_assets,
                 self._camera,
             )

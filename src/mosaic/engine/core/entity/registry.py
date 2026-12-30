@@ -1,0 +1,140 @@
+"""
+Asset registry — the engine's resource table: unique IDs for scene resources.
+
+Deep asset management (loading, dedup, lifetime) is the engine's job, never
+the scene's: a scene declares *which files* it needs under readable string
+IDs (``"room"``, ``"viking"``) and the registry loads them (through the
+path-keyed caches), interns each ID to a small integer once, and resolves
+names in both directions.
+
+Why IDs instead of object references:
+
+* scene code — and future scene *files* — reference resources by name:
+  portable, readable, serializable. Object identity is an implementation
+  detail.
+* the engine hands integers (`mesh_ids`/`texture_ids` arrays) to the
+  numpy data layer, and the renderer indexes its GPU uploads by those
+  integers instead of hashing Python object identities — the aliasing
+  hazard of identity keys disappears with them.
+
+Registration is eager: the file loads at registration time, so a bad path
+fails at build time, never at first draw. Registering the same *file* under
+two names is allowed — the cache guarantees one loaded asset shared by both
+names.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from mosaic.engine.renderer.assets.cache import ModelCache, TextureCache
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from mosaic.engine.renderer.assets.mesh import Mesh
+    from mosaic.engine.renderer.assets.texture import Texture
+
+
+class AssetRegistry:
+    """
+    String-ID ↔ API-agnostic resource table, owned by the engine.
+
+    Every registered model/texture gets a stable integer ID — its position
+    in the resource list, so IDs are dense, small, and stable for the run.
+    Scenes author with string IDs; the data layer and the renderer consume
+    integers. The path-keyed caches underneath guarantee that the same file
+    registered twice loads exactly once.
+    """
+
+    _model_cache: ModelCache
+    _texture_cache: TextureCache
+    # name → interned ID, and ID → resource. The lists are the ID space:
+    # an ID is simply the resource's position in its list.
+    _model_names: dict[str, int]
+    _model_resources: list[Mesh]
+    _texture_names: dict[str, int]
+    _texture_resources: list[Texture]
+
+    def __init__(self) -> None:
+        self._model_cache = ModelCache()
+        self._texture_cache = TextureCache()
+        self._model_names = {}
+        self._model_resources = []
+        self._texture_names = {}
+        self._texture_resources = []
+
+    def register_model(self, name: str, path: Path) -> int:
+        """
+        Register a model file under `name` and return its integer ID.
+
+        The OBJ loads immediately (through the cache), so a bad path fails
+        here, at build time. Registering the same `name` twice is an error —
+        IDs must be unique; registering the same *file* under two names is
+        fine (the cache shares the one loaded Mesh).
+        """
+        if name in self._model_names:
+            error = f"a model is already registered under the ID {name!r}"
+            raise ValueError(error)
+        # the cache returns the Model wrapper; the registry holds the inner
+        # Mesh (pure geometry data) — what the scene actually draws
+        self._model_resources.append(self._model_cache.get(path).mesh)
+        resource_id = len(self._model_resources) - 1
+        self._model_names[name] = resource_id
+        return resource_id
+
+    def register_texture(self, name: str, path: Path) -> int:
+        """
+        Register a texture file under `name` and return its integer ID.
+
+        Same contract as `register_model`: eager load, unique name, one
+        loaded asset shared by duplicate registrations of the same file.
+        """
+        if name in self._texture_names:
+            error = f"a texture is already registered under the ID {name!r}"
+            raise ValueError(error)
+        self._texture_resources.append(self._texture_cache.get(path))
+        resource_id = len(self._texture_resources) - 1
+        self._texture_names[name] = resource_id
+        return resource_id
+
+    def mesh_id(self, name: str) -> int:
+        """
+        The interned integer ID registered under `name`.
+
+        The data layer's lookup (EntityStore.place resolves names once and
+        keeps only integers afterwards); a typo fails loudly here.
+        """
+        resource_id = self._model_names.get(name)
+        if resource_id is None:
+            error = f"no model is registered under the ID {name!r}"
+            raise ValueError(error)
+        return resource_id
+
+    def texture_id(self, name: str) -> int:
+        """The interned texture ID registered under `name` (see `mesh_id`)."""
+        resource_id = self._texture_names.get(name)
+        if resource_id is None:
+            error = f"no texture is registered under the ID {name!r}"
+            raise ValueError(error)
+        return resource_id
+
+    def mesh(self, name: str) -> Mesh:
+        """The Mesh registered under `name`; a typo fails loudly at build time."""
+        return self._model_resources[self.mesh_id(name)]
+
+    def texture(self, name: str) -> Texture:
+        """The Texture registered under `name` (see `mesh`)."""
+        return self._texture_resources[self.texture_id(name)]
+
+    def mesh_at(self, resource_id: int) -> Mesh:
+        """The Mesh behind an interned integer ID (the renderer's lookup)."""
+        return self._model_resources[resource_id]
+
+    def texture_at(self, resource_id: int) -> Texture:
+        """The Texture behind an interned integer ID (see `mesh_at`)."""
+        return self._texture_resources[resource_id]
+
+    def close(self) -> None:
+        """Close every cached CPU texture (releases the pixel data)."""
+        self._texture_cache.close()

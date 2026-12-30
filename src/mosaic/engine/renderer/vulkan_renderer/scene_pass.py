@@ -40,10 +40,10 @@ if TYPE_CHECKING:
 
     from vulkan_py.handles import VkDescriptorSet
 
-    from mosaic.engine.core.camera import Camera
+    from mosaic.engine.core.camera.camera import Camera
+    from mosaic.engine.core.entity.entity_store import EntityStore
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
     from mosaic.engine.platform.backend.vulkan.vulkan_swapchain import VulkanSwapchain
-    from mosaic.engine.renderer.assets.scene import Scene
     from mosaic.engine.renderer.vulkan_renderer.scene_gpu_assets import SceneGpuAssets
     from mosaic.engine.renderer.vulkan_renderer.vulkan_mesh import VulkanMesh
 
@@ -67,15 +67,20 @@ class ScenePass(RenderStage):
     _model_ubos_mapped: list[Any]
     _model_ubo_stride: int
     # the packed size of one model UBO (64 bytes) — the stride above can be
-    # larger when the driver demands more offset alignment; the batch blob
-    # path needs both to know whether the buffer is dense (_write_model_blob)
+    # larger when the driver demands more offset alignment; the packed-copy
+    # path needs both to know whether the buffer is dense (_write_model_packed)
     _model_ubo_size: int
     _camera_ubos: list[vk.VkBuffer]
     _camera_ubos_mapped: list[Any]
     _descriptor_pool: vk.VkDescriptorPool
     _descriptor_set_layout: vk.VkDescriptorSetLayout
     _descriptor_sets: list[list[vk.VkDescriptorSet]]
-    _scene: Scene
+    _store: EntityStore
+    # the store's models_version each swapchain image has copied into its
+    # model UBO buffer (see update()): per-image tracking is what lets
+    # every image eventually receive every published version — no image
+    # can be left stale the way a consume-once channel could
+    _uploaded_model_versions: list[int]
     _gpu_assets: SceneGpuAssets
     _camera: Camera
     _depth_image: vk.VkImage
@@ -91,16 +96,16 @@ class ScenePass(RenderStage):
         self,
         device: VulkanDevice,
         swapchain: VulkanSwapchain,
-        scene: Scene,
+        store: EntityStore,
         gpu_assets: SceneGpuAssets,
         camera: Camera,
     ) -> None:
         self._device = device
         self._swapchain = swapchain
-        # the scene definition and its GPU uploads are borrowed from the
+        # the entity store and its GPU uploads are borrowed from the
         # renderer and outlive this pass (they survive swapchain recreation);
         # the pass only owns the per-swapchain rendering state built below
-        self._scene = scene
+        self._store = store
         self._gpu_assets = gpu_assets
         # the camera is borrowed from the Engine (via the renderer): it owns
         # the orientation state and the matrices; the pass only reads them
@@ -265,11 +270,13 @@ class ScenePass(RenderStage):
         # (each entity's set points at its own model-UBO slice + the
         # per-image camera UBO + its texture). Pipeline, viewport, scissor
         # and the attachments were bound above and never change in the loop.
+        # draw_order and draw_meshes are parallel lists built once with the
+        # uploads: the loop is a plain walk — no per-draw array indexing,
+        # no hashing of Python objects
         last_mesh: VulkanMesh | None = None
-        for entity_index in self._gpu_assets.draw_order:
-            entity = self._scene.entities[entity_index]
-            gpu_mesh = self._gpu_assets.mesh_for(entity.mesh)
-
+        for entity_index, gpu_mesh in zip(
+            self._gpu_assets.draw_order, self._gpu_assets.draw_meshes, strict=True
+        ):
             # the mesh object is the dedup key, so identity comparison is
             # enough to know whether the buffers actually changed
             if gpu_mesh is not last_mesh:
@@ -487,17 +494,17 @@ class ScenePass(RenderStage):
             len(packed_camera),
         )
 
-        # Model UBOs — one channel: the batch blob TransformSync publishes
-        # whenever any entity's transform changed (column-major mat4s, 64
-        # bytes each, the layout _write_model_ubo packs). Bulk-copy it into
-        # the acquired image's buffer. When nothing changed the sync
-        # publishes nothing and this image's buffer already holds the right
-        # matrices, so there is nothing to write — the write only ever
+        # Model UBOs — the store publishes a version counter each time it
+        # recomposes (core/entity/entity_store.py sync()). This image copies the
+        # packed matrix buffer only when it has not seen that version yet:
+        # frames that change nothing copy nothing, and every swapchain
+        # image eventually receives every version. The write only ever
         # targets the acquired image, so an in-flight frame keeps reading
         # the matrices it was submitted with.
-        batch = self._scene.take_batch_models()
-        if batch is not None:
-            self._write_model_blob(image_index, batch)
+        version = self._store.models_version
+        if version != self._uploaded_model_versions[image_index]:
+            self._write_model_packed(image_index)
+            self._uploaded_model_versions[image_index] = version
 
     @override
     def resize(self, width: int = 0, height: int = 0) -> None:
@@ -535,7 +542,7 @@ class ScenePass(RenderStage):
         """
         Release the resources owned by this pass.
 
-        The scene's GPU assets are *borrowed* from the renderer (which owns
+        The store's GPU uploads are *borrowed* from the renderer (which owns
         them via ``SceneGpuAssets`` and outlives this pass) — they are not
         closed here. Only the per-swapchain state this pass allocated is.
         """
@@ -742,12 +749,11 @@ class ScenePass(RenderStage):
         the stride query below.
 
         The buffers are filled here (not lazily on the first update) because
-        a pass recreation on resize must not hand the GPU garbage. The sync
-        layer (core/transform_sync.py) only publishes when an entity's
-        transform actually changed, so this creation-time fill is what
-        guarantees the fresh buffers start valid: static entities are already
-        correct (they never move), and animated entities self-heal on the
-        next sync that sees them change.
+        a pass recreation on resize must not hand the GPU garbage. The store
+        pre-composes every entity's matrix when the grid is placed, so this
+        creation-time fill copies valid data into every fresh buffer; from
+        there on, each image picks up every version the store publishes on
+        its next update (see update() and _uploaded_model_versions).
         """
         model_size = len(ModelUniformBuffer(glm.mat4(1.0)).to_bytes())
         alignment = self._device.physical_device_properties.limits.minUniformBufferOffsetAlignment
@@ -756,7 +762,7 @@ class ScenePass(RenderStage):
         self._model_ubo_stride = max(model_size, alignment)
         self._model_ubo_size = model_size
 
-        entity_count = len(self._scene.entities)
+        entity_count = self._store.entity_count
         # a zero-size VkBuffer is illegal; keep at least one UBO's worth
         buffer_size = max(entity_count * self._model_ubo_stride, model_size)
 
@@ -798,10 +804,13 @@ class ScenePass(RenderStage):
             )
             self._gpu_objects.add(buffer_memory, self._unmap_and_free_memory)
 
-        # initial fill: every entity's model matrix into every image's buffer
+        # initial fill: every image's buffer starts as a copy of the
+        # store's packed buffer (one bulk copy per image), and the per-image
+        # version trackers start at the current version — the next sync that
+        # changes anything bumps it, and every image picks that up
+        self._uploaded_model_versions = [self._store.models_version] * image_count
         for image_index in range(image_count):
-            for entity_index, entity in enumerate(self._scene.entities):
-                self._write_model_ubo(image_index, entity_index, entity.model)
+            self._write_model_packed(image_index)
 
     def _create_camera_ubos(self) -> None:
         """
@@ -847,37 +856,31 @@ class ScenePass(RenderStage):
             )
             self._gpu_objects.add(buffer_memory, self._unmap_and_free_memory)
 
-    def _write_model_ubo(self, image_index: int, entity_index: int, model: glm.mat4) -> None:
-        """Pack one entity's model matrix into its slice of the big buffer."""
-        packed = ModelUniformBuffer(model=model).to_bytes()
-        ctypes.memmove(
-            self._model_ubos_mapped[image_index].value + entity_index * self._model_ubo_stride,
-            packed,
-            len(packed),
-        )
-
-    def _write_model_blob(self, image_index: int, blob: bytes) -> None:
+    def _write_model_packed(self, image_index: int) -> None:
         """
-        Copy a batch blob into the image's model buffer (one pass).
+        Copy the store's packed matrix buffer into one image's UBO buffer.
 
-        The blob holds every entity's matrix back to back (column-major,
-        `_model_ubo_size` bytes each — the layout `_write_model_ubo` packs
-        per entity). When the stride equals the matrix size the buffer is
-        dense and a single memmove covers it; otherwise copy slice by
-        slice around the alignment padding (the fallback — drivers that
-        demand more than 64 bytes of offset alignment rarely do).
+        The store keeps every entity's matrix back to back as 16
+        column-major float32s (64 bytes each — the layout the model UBO
+        packs). When the stride equals the matrix size the buffer is dense
+        and a single memmove covers it; otherwise copy slice by slice
+        around the alignment padding (the fallback — drivers that demand
+        more than 64 bytes of offset alignment rarely do).
         """
+        packed = self._store.models_packed
         mapped = self._model_ubos_mapped[image_index]
         if self._model_ubo_stride == self._model_ubo_size:
-            ctypes.memmove(mapped, blob, len(blob))
+            # dense: the packed buffer IS the buffer layout, one memmove
+            ctypes.memmove(mapped, packed.ctypes.data, packed.nbytes)
             return
 
+        # padded: copy each matrix to the start of its stride slot
         size = self._model_ubo_size
         stride = self._model_ubo_stride
-        for entity_index in range(len(blob) // size):
+        for entity_index in range(packed.shape[0]):
             ctypes.memmove(
                 mapped.value + entity_index * stride,
-                blob[entity_index * size : (entity_index + 1) * size],
+                packed[entity_index].ctypes.data,
                 size,
             )
 
@@ -889,7 +892,7 @@ class ScenePass(RenderStage):
     def _create_descriptor_pool(self) -> None:
         # two UBOs (model + camera) + one texture sampler per
         # (swapchain image, entity) pair
-        set_count = len(self._swapchain.swapchain_images) * len(self._scene.entities)
+        set_count = len(self._swapchain.swapchain_images) * self._store.entity_count
 
         uniform_buffer_pool_size = vk.VkDescriptorPoolSize(
             type=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -931,7 +934,7 @@ class ScenePass(RenderStage):
 
     def _create_descriptor_sets(self) -> None:
         image_count = len(self._swapchain.swapchain_images)
-        entity_count = len(self._scene.entities)
+        entity_count = self._store.entity_count
         set_count = image_count * entity_count
 
         layouts: Array[vk.VkDescriptorSetLayout] = (vk.VkDescriptorSetLayout * set_count)(
@@ -963,7 +966,7 @@ class ScenePass(RenderStage):
         camera_range = len(CameraUniformBuffer(glm.mat4(1.0), glm.mat4(1.0)).to_bytes())
 
         for image_index in range(image_count):
-            for entity_index, entity in enumerate(self._scene.entities):
+            for entity_index in range(entity_count):
                 # the model write points at this entity's slice of the big
                 # per-image buffer (offset must be alignment-safe — the
                 # stride was chosen for that in _create_model_ubos)
@@ -981,8 +984,11 @@ class ScenePass(RenderStage):
                 )
 
                 # the texture write is static: set once here, only the UBO
-                # contents change per frame
-                gpu_texture = self._gpu_assets.texture_for(entity.texture)
+                # contents change per frame. The store's int32 texture IDs
+                # key into the renderer-owned uploads (no per-entity Python
+                # objects on the hot path)
+                texture_id = int(self._store.texture_ids[entity_index])
+                gpu_texture = self._gpu_assets.texture_for(texture_id)
                 image_info = vk.VkDescriptorImageInfo(
                     sampler=gpu_texture.sampler,
                     imageView=gpu_texture.image_view,
