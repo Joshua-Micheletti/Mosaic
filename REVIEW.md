@@ -70,6 +70,10 @@ code is heavily commented. Good foundations.
   `calculate_mip_levels`, and UBO packing would be cheap wins.
 - `Vertex` dedup uses exact float equality as hash keys — works today, fragile
   tomorrow; quantize or use a tolerance-based key if models get more complex.
+- OBJ loader ignores `s` (smooth shading group) statements — observed 2026-12-31
+  loading `viking_room.obj` ("Unimplemented OBJ format statement 's'"). The
+  parser warns and continues, so meshes still load; only a real concern if an
+  asset ever needs smooth-group-driven normals.
 - `Model.from_file` parse floor on huge meshes (measured 2026-12-30 on the
   1.77M-triangle blade): the per-corner dedup was vectorized with numpy
   (12.5 s → ~3 s; identical output up to vertex renumbering), so the

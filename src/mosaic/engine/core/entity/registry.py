@@ -92,6 +92,22 @@ class AssetRegistry:
         self._model_names[name] = resource_id
         return resource_id
 
+    def register_mesh(self, name: str, mesh: Mesh) -> int:
+        """
+        Register an in-memory Mesh under `name` and return its integer ID.
+
+        The escape hatch for procedural geometry that has no file to load
+        (debug shapes like the cube light markers) — `register_model` is
+        the file-backed path. Same contract: unique name, eager.
+        """
+        if name in self._model_names:
+            error = f"a model is already registered under the ID {name!r}"
+            raise ValueError(error)
+        self._model_resources.append(mesh)
+        resource_id = len(self._model_resources) - 1
+        self._model_names[name] = resource_id
+        return resource_id
+
     def register_texture(self, name: str, path: Path) -> int:
         """
         Register a texture file under `name` and return its integer ID.
