@@ -12,7 +12,7 @@ Why IDs instead of object references:
 * scene code — and future scene *files* — reference resources by name:
   portable, readable, serializable. Object identity is an implementation
   detail.
-* the engine hands integers (`mesh_ids`/`texture_ids` arrays) to the
+* the engine hands integers (`mesh_ids`/`material_ids` arrays) to the
   numpy data layer, and the renderer indexes its GPU uploads by those
   integers instead of hashing Python object identities — the aliasing
   hazard of identity keys disappears with them.
@@ -20,14 +20,19 @@ Why IDs instead of object references:
 Registration is eager: the file loads at registration time, so a bad path
 fails at build time, never at first draw. Registering the same *file* under
 two names is allowed — the cache guarantees one loaded asset shared by both
-names.
+names. Materials are the exception to eager file loading: they declare
+already-loaded resources (by texture name), so registration only interns
+the description.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from pyglm import glm
+
 from mosaic.engine.renderer.assets.cache import ModelCache, TextureCache
+from mosaic.engine.renderer.assets.material import Material
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -55,6 +60,8 @@ class AssetRegistry:
     _model_resources: list[Mesh]
     _texture_names: dict[str, int]
     _texture_resources: list[Texture]
+    _material_names: dict[str, int]
+    _material_resources: list[Material]
 
     def __init__(self) -> None:
         self._model_cache = ModelCache()
@@ -63,6 +70,8 @@ class AssetRegistry:
         self._model_resources = []
         self._texture_names = {}
         self._texture_resources = []
+        self._material_names = {}
+        self._material_resources = []
 
     def register_model(self, name: str, path: Path) -> int:
         """
@@ -98,6 +107,37 @@ class AssetRegistry:
         self._texture_names[name] = resource_id
         return resource_id
 
+    def register_material(
+        self,
+        name: str,
+        albedo: str,
+        base_color: glm.vec3 | None = None,
+        emissive: glm.vec3 | None = None,
+    ) -> int:
+        """
+        Register a material under `name` and return its integer ID.
+
+        `albedo` is the *texture name* the material samples (it must already
+        be registered — the albedo resolves to that texture's interned ID,
+        the same integer space the renderer indexes GPU uploads by). The
+        optional tint/emissive default to white/black; everything else on
+        the Material keeps its dataclass default (roughness, metallic) until
+        the PBR work reads them.
+        """
+        if name in self._material_names:
+            error = f"a material is already registered under the ID {name!r}"
+            raise ValueError(error)
+        self._material_resources.append(
+            Material(
+                albedo_id=self.texture_id(albedo),
+                base_color=glm.vec3(1.0, 1.0, 1.0) if base_color is None else base_color,
+                emissive=glm.vec3(0.0, 0.0, 0.0) if emissive is None else emissive,
+            )
+        )
+        resource_id = len(self._material_resources) - 1
+        self._material_names[name] = resource_id
+        return resource_id
+
     def mesh_id(self, name: str) -> int:
         """
         The interned integer ID registered under `name`.
@@ -119,6 +159,14 @@ class AssetRegistry:
             raise ValueError(error)
         return resource_id
 
+    def material_id(self, name: str) -> int:
+        """The interned material ID registered under `name` (see `mesh_id`)."""
+        resource_id = self._material_names.get(name)
+        if resource_id is None:
+            error = f"no material is registered under the ID {name!r}"
+            raise ValueError(error)
+        return resource_id
+
     def mesh(self, name: str) -> Mesh:
         """The Mesh registered under `name`; a typo fails loudly at build time."""
         return self._model_resources[self.mesh_id(name)]
@@ -127,6 +175,10 @@ class AssetRegistry:
         """The Texture registered under `name` (see `mesh`)."""
         return self._texture_resources[self.texture_id(name)]
 
+    def material(self, name: str) -> Material:
+        """The Material registered under `name` (see `mesh`)."""
+        return self._material_resources[self.material_id(name)]
+
     def mesh_at(self, resource_id: int) -> Mesh:
         """The Mesh behind an interned integer ID (the renderer's lookup)."""
         return self._model_resources[resource_id]
@@ -134,6 +186,10 @@ class AssetRegistry:
     def texture_at(self, resource_id: int) -> Texture:
         """The Texture behind an interned integer ID (see `mesh_at`)."""
         return self._texture_resources[resource_id]
+
+    def material_at(self, resource_id: int) -> Material:
+        """The Material behind an interned integer ID (see `mesh_at`)."""
+        return self._material_resources[resource_id]
 
     def close(self) -> None:
         """Close every cached CPU texture (releases the pixel data)."""

@@ -16,9 +16,10 @@ if TYPE_CHECKING:
     from mosaic.engine.renderer.assets.mesh import Mesh
 
 # Vertex input descriptions matching the layout VulkanMesh packs below
-# (8 floats per vertex: position, color, uv; stride 32 bytes). Passes that
-# draw a VulkanMesh pass these to create_graphics_pipeline so the pipeline
-# description and the vertex packing stay in sync.
+# (8 floats per vertex: position, normal, uv; stride 32 bytes). Locations
+# are pos=0, normal=1, uv=2 — the vertex shader's VSInput must declare the
+# same. Passes that draw a VulkanMesh pass these to create_graphics_pipeline
+# so the pipeline description and the vertex packing stay in sync.
 MESH_VERTEX_BINDINGS: tuple[vk.VkVertexInputBindingDescription, ...] = (
     vk.VkVertexInputBindingDescription(
         binding=0,
@@ -66,10 +67,10 @@ class VulkanMesh(Closable):
         self._gpu_objects = GpuObjects(device.device)
 
         # pack the vertices in a byte configuration that is useful by the GPU:
-        # 8 floats per vertex (position, color, uv), matching the vertex input
+        # 8 floats per vertex (position, normal, uv), matching the vertex input
         # description of the graphics pipeline (stride 32)
         packed_vertices = b"".join(
-            struct.pack("<8f", *vertex.pos, *vertex.color, *vertex.uv) for vertex in mesh.vertices
+            struct.pack("<8f", *vertex.pos, *vertex.normal, *vertex.uv) for vertex in mesh.vertices
         )
         packed_indices = struct.pack(f"<{self._index_count}I", *mesh.indices)
 

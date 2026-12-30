@@ -37,8 +37,8 @@ from pyglm import glm
 
 if TYPE_CHECKING:
     from mosaic.engine.core.entity.entity_store import EntityStore
+    from mosaic.engine.renderer.assets.material import Material
     from mosaic.engine.renderer.assets.mesh import Mesh
-    from mosaic.engine.renderer.assets.texture import Texture
 
 
 class EntityHandle:
@@ -127,6 +127,6 @@ class EntityHandle:
         return self._store.mesh(self._index)
 
     @property
-    def texture(self) -> Texture:
-        """The entity's texture — resolved from its registry ID through the store."""
-        return self._store.texture(self._index)
+    def material(self) -> Material:
+        """The entity's material — resolved from its registry ID through the store."""
+        return self._store.material(self._index)

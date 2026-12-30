@@ -18,9 +18,10 @@ if TYPE_CHECKING:
 # pywavefront vertex format component widths: T2F=uv, C3F=color, N3F=normal, V3F=position
 _COMPONENTS = {"T2F": 2, "C3F": 3, "N3F": 3, "V3F": 3}
 
-# Dedup key layout (float32): pos(3) | color(3) | uv(2). Mirrors Vertex's own
+# Dedup key layout (float32): pos(3) | uv(2) | normal(3). Mirrors Vertex's own
 # equality semantics — glm vectors hold float32 components, so keys compare
-# at exactly the precision the per-vertex dedup always used.
+# at exactly the precision the per-vertex dedup always used. Per-vertex color
+# is gone (color lives on the Material now), the normal takes its bytes.
 _KEY_WIDTH = 8
 
 
@@ -32,8 +33,9 @@ def _corner_key_rows(material: Material) -> np.ndarray:
     every triangle contributes its three corners as separate entries — so
     row ``i`` corresponds to corner ``i`` of the index buffer. Fields are
     sliced according to the material's ``vertex_format``; absent attributes
-    take the same defaults Vertex construction used (white color, uv
-    ``(0, 0)`` with v flipped).
+    take the same defaults Vertex construction used (uv ``(0, 0)`` with v
+    flipped; normal ``(0, 0, 1)`` — models without normals still light
+    sanely as flat-facing surfaces).
     """
     fields = material.vertex_format.split("_")
     stride = sum(_COMPONENTS[field] for field in fields)
@@ -52,19 +54,19 @@ def _corner_key_rows(material: Material) -> np.ndarray:
     keys = np.empty((rows.shape[0], _KEY_WIDTH), dtype=np.float32)
     keys[:, 0:3] = rows[:, columns["V3F"]]
 
-    if "C3F" in columns:
-        keys[:, 3:6] = rows[:, columns["C3F"]]
-    else:
-        keys[:, 3:6] = 1.0
-
     # OBJ uv origin is top-left; flip v to match the engine's convention.
     # The flipped default (0, 0) is (0, 1).
     if "T2F" in columns:
         uv = rows[:, columns["T2F"]]
-        keys[:, 6] = uv[:, 0]
-        keys[:, 7] = 1.0 - uv[:, 1]
+        keys[:, 3] = uv[:, 0]
+        keys[:, 4] = 1.0 - uv[:, 1]
     else:
-        keys[:, 6:8] = (0.0, 1.0)
+        keys[:, 3:5] = (0.0, 1.0)
+
+    if "N3F" in columns:
+        keys[:, 5:8] = rows[:, columns["N3F"]]
+    else:
+        keys[:, 5:8] = (0.0, 0.0, 1.0)
 
     return keys
 
@@ -82,9 +84,9 @@ class Model:
         """
         Parse an OBJ file into a Mesh (CPU-side only; no GPU resources).
 
-        Vertices are deduplicated so that identical position/color/uv triples
-        share a single index — OBJ files often split geometry per material,
-        which would otherwise duplicate every vertex.
+        Vertices are deduplicated so that identical position/uv/normal
+        triples share a single index — OBJ files often split geometry per
+        material, which would otherwise duplicate every vertex.
         """
         scene = pywavefront.Wavefront(str(path), create_materials=True)
 
@@ -104,8 +106,8 @@ class Model:
         vertices = [
             Vertex(
                 glm.vec3(*row[0:3]),
-                glm.vec3(*row[3:6]),
-                glm.vec2(x=row[6], y=row[7]),
+                glm.vec2(x=row[3], y=row[4]),
+                glm.vec3(*row[5:8]),
             )
             for row in unique_keys
         ]

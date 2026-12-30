@@ -57,7 +57,16 @@ class Engine(Closable, Runnable):
         self._cursor_grabbed = True
         self._platform.window.set_cursor_grabbed(True)
         self._renderer = Renderer(
-            driver=VulkanRenderer(self._platform.backend, self._store, self._assets, self._camera)
+            driver=VulkanRenderer(
+                self._platform.backend,
+                self._store,
+                self._assets,
+                self._camera,
+                # the scene's declared lights: borrowed by the renderer and
+                # repacked into the scene pass's per-image lights UBO each
+                # frame (lights may move any frame)
+                self._scene.lights,
+            )
         )
 
     @override

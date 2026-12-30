@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from mosaic.engine.core.entity.entity_store import EntityStore
     from mosaic.engine.core.entity.registry import AssetRegistry
+    from mosaic.engine.core.light import Light
 
 
 class Scene(ABC):
@@ -41,14 +42,29 @@ class Scene(ABC):
     everything simulation-specific (motion parameters, timers) private to
     themselves. ``assets`` is the registry they register their files under
     before placing anything; it is kept for scenes that need it later.
+
+    Lights are scene data too: the scene declares them once via
+    ``add_light`` (and may move them from ``update``); the renderer copies
+    the list into the lights UBO every frame.
     """
 
     _store: EntityStore
     _assets: AssetRegistry
+    _lights: list[Light]
 
     def __init__(self, store: EntityStore, assets: AssetRegistry) -> None:
         self._store = store
         self._assets = assets
+        self._lights = []
+
+    @property
+    def lights(self) -> list[Light]:
+        """The scene's declared lights — the renderer borrows this list."""
+        return self._lights
+
+    def add_light(self, light: Light) -> None:
+        """Declare a light source for the scene (appended, never copied)."""
+        self._lights.append(light)
 
     @abstractmethod
     def update(self, dt: float) -> None:

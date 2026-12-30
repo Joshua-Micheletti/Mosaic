@@ -134,7 +134,8 @@ class DemoScene(Scene):
         # loader, a cache, or a store array row directly.
         assets.register_model("room", important_directories["models"] / "viking_room.obj")
         assets.register_texture("viking", important_directories["textures"] / "viking_room.png")
-        store.place("room", "viking", _grid_positions())
+        assets.register_material("viking_room", "viking")
+        store.place("room", "viking_room", _grid_positions())
 
         # motion parameters: one deterministic per-entity variation in
         # [0, 1) — the classic sin-dot hash of the index — drives every

@@ -11,15 +11,21 @@ if TYPE_CHECKING:
 
 @dataclass(eq=False)
 class Vertex:
-    """Vertex dataclass: position, color, and texture coordinates."""
+    """
+    Vertex dataclass: position, texture coordinates, and normal.
+
+    Per-vertex color is gone — surface color is a material property now
+    (see lighting-and-materials.md §1/§3) — and the normal takes its
+    bytes, so the vertex stays 8 floats / 32 bytes.
+    """
 
     pos: glm.vec3
-    color: glm.vec3
     uv: glm.vec2
+    normal: glm.vec3
 
     def _key(self) -> tuple[float, ...]:
         return tuple(
-            float(component) for vector in (self.pos, self.color, self.uv) for component in vector
+            float(component) for vector in (self.pos, self.uv, self.normal) for component in vector
         )
 
     def __eq__(self, other: object) -> bool:

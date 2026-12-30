@@ -7,7 +7,7 @@ This is the layer between the scene and the GPU (see scene-ownership.md):
   which registered resource IDs) and writes each entity's new transform
   state every frame — absolute values, never deltas or dirty flags;
 * *this layer* owns every entity's data — position, rotation, scale, the
-  rest anchors the scene oscillates around, and the mesh/texture resource
+  rest anchors the scene oscillates around, and the mesh/material resource
   IDs — diffs the state against what the GPU last saw, composes the model
   matrices that changed (numpy batch, no per-entity Python), and publishes
   one packed matrix buffer the renderer copies from.
@@ -37,8 +37,8 @@ from mosaic.engine.core.entity.entity_handle import EntityHandle
 
 if TYPE_CHECKING:
     from mosaic.engine.core.entity.registry import AssetRegistry
+    from mosaic.engine.renderer.assets.material import Material
     from mosaic.engine.renderer.assets.mesh import Mesh
-    from mosaic.engine.renderer.assets.texture import Texture
 
 
 def _rotation_rows(value: glm.mat4 | np.ndarray | None, count: int) -> np.ndarray:
@@ -96,7 +96,7 @@ class EntityStore:
     _rest_scale: np.ndarray  # (N, 3) float32
     # interned registry IDs — what each entity draws (see AssetRegistry)
     _mesh_ids: np.ndarray  # (N,) int32
-    _texture_ids: np.ndarray  # (N,) int32
+    _material_ids: np.ndarray  # (N,) int32
     # optional names — the human face of entity identity: name -> row and
     # row -> name, kept in lockstep. Naming is authoring sugar (by_name /
     # rename); every mechanism below still speaks in rows
@@ -121,7 +121,7 @@ class EntityStore:
         self._rest_position = np.zeros((0, 3), dtype=np.float32)
         self._rest_scale = np.zeros((0, 3), dtype=np.float32)
         self._mesh_ids = np.zeros((0,), dtype=np.int32)
-        self._texture_ids = np.zeros((0,), dtype=np.int32)
+        self._material_ids = np.zeros((0,), dtype=np.int32)
         self._names = {}
         self._entity_names = {}
         self._last_position = self._position.copy()
@@ -166,9 +166,9 @@ class EntityStore:
         return self._mesh_ids
 
     @property
-    def texture_ids(self) -> np.ndarray:
-        """Per-entity texture resource IDs — (N,) int32 (the renderer's build-time input)."""
-        return self._texture_ids
+    def material_ids(self) -> np.ndarray:
+        """Per-entity material resource IDs — (N,) int32 (the renderer's build-time input)."""
+        return self._material_ids
 
     @property
     def models_packed(self) -> np.ndarray:
@@ -189,7 +189,7 @@ class EntityStore:
     def place(
         self,
         mesh: str,
-        texture: str,
+        material: str,
         positions: np.ndarray,
         rotation: glm.mat4 | np.ndarray | None = None,
         scale: glm.vec3 | np.ndarray | None = None,
@@ -237,7 +237,7 @@ class EntityStore:
         # resolve the IDs once for the batch — a typo'd ID fails here,
         # loudly, never silently at draw time
         mesh_id = self._assets.mesh_id(mesh)
-        texture_id = self._assets.texture_id(texture)
+        material_id = self._assets.material_id(material)
 
         rotation_rows = _rotation_rows(rotation, count)
         scale_rows = _scale_rows(scale, count)
@@ -254,7 +254,7 @@ class EntityStore:
         self._rest_position[start:] = positions
         self._rest_scale[start:] = scale_rows
         self._mesh_ids[start:] = mesh_id
-        self._texture_ids[start:] = texture_id
+        self._material_ids[start:] = material_id
 
         # compose the new rows right away: the packed buffer must always
         # hold a valid matrix for every entity (the renderer's initial
@@ -362,10 +362,10 @@ class EntityStore:
         self._check_entity_index(index)
         return self._assets.mesh_at(int(self._mesh_ids[index]))
 
-    def texture(self, index: int) -> Texture:
-        """The Texture the entity at `index` draws (see `mesh`)."""
+    def material(self, index: int) -> Material:
+        """The Material the entity at `index` draws (resolved through the registry)."""
         self._check_entity_index(index)
-        return self._assets.texture_at(int(self._texture_ids[index]))
+        return self._assets.material_at(int(self._material_ids[index]))
 
     def sync(self) -> None:
         """
@@ -464,7 +464,7 @@ class EntityStore:
         self._rest_position = grow(self._rest_position)
         self._rest_scale = grow(self._rest_scale)
         self._mesh_ids = grow(self._mesh_ids)
-        self._texture_ids = grow(self._texture_ids)
+        self._material_ids = grow(self._material_ids)
         self._last_position = grow(self._last_position)
         self._last_rotation = grow(self._last_rotation)
         self._last_scale = grow(self._last_scale)

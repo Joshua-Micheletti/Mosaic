@@ -26,13 +26,14 @@ class SceneGpuAssets(Closable):
     The GPU side of the scene's resources, uploaded once per registry ID.
 
     Resources are keyed by their interned registry ID — the small int the
-    store's mesh_ids/texture_ids columns carry — not by Python object
-    identity. An ID can never point at a different resource, so the id()
-    recycling hazard that identity-keyed tables carried simply does not
-    exist here; the registry owns the CPU assets for the whole run (see
-    scene-ownership.md / REVIEW item 5). Each *referenced* resource is
-    uploaded exactly once, however many entities draw it: np.unique over
-    the ID column is the dedup — C-speed, no Python loop, no bookkeeping.
+    store's mesh_ids column carries, and the albedo IDs the materials'
+    reference — not by Python object identity. An ID can never point at a
+    different resource, so the id() recycling hazard that identity-keyed
+    tables carried simply does not exist here; the registry owns the CPU
+    assets for the whole run (see scene-ownership.md / REVIEW item 5).
+    Each *referenced* resource is uploaded exactly once, however many
+    entities draw it: np.unique over the ID column is the dedup — C-speed,
+    no Python loop, no bookkeeping.
 
     Ownership: the *renderer* owns one of these for the whole run, not any
     single pass. The uploads depend only on the device — not on the swapchain —
@@ -43,8 +44,8 @@ class SceneGpuAssets(Closable):
     """
 
     _mesh_uploads: dict[int, VulkanMesh]  # mesh ID -> upload
-    _texture_uploads: dict[int, VulkanTexture]  # texture ID -> upload
-    _draw_order: list[int]  # entity indices sorted by (mesh ID, texture ID)
+    _texture_uploads: dict[int, VulkanTexture]  # albedo texture ID -> upload
+    _draw_order: list[int]  # entity indices sorted by (mesh ID, albedo texture ID)
     # aligned with _draw_order: the record path is a plain list walk of
     # these two lists — no per-draw array indexing or hashing
     _draw_meshes: list[VulkanMesh]
@@ -57,7 +58,19 @@ class SceneGpuAssets(Closable):
         command_pool: vk.VkCommandPool,
     ) -> None:
         mesh_ids = store.mesh_ids
-        texture_ids = store.texture_ids
+
+        # one albedo texture ID per entity, resolved through its material:
+        # the store's column is now material IDs (surface properties live
+        # on the Material), but the GPU still uploads and binds textures —
+        # materials are build-time constants, so this one-time mapping is
+        # as cheap as reading the column it replaces
+        albedo_ids = np.fromiter(
+            (
+                registry.material_at(int(material_id)).albedo_id
+                for material_id in store.material_ids
+            ),
+            dtype=np.int32,
+        )
 
         # upload each referenced resource exactly once, keyed by ID
         self._mesh_uploads = {
@@ -65,17 +78,15 @@ class SceneGpuAssets(Closable):
             for mesh_id in np.unique(mesh_ids)
         }
         self._texture_uploads = {
-            int(texture_id): VulkanTexture(
-                device, command_pool, registry.texture_at(int(texture_id))
-            )
-            for texture_id in np.unique(texture_ids)
+            int(albedo_id): VulkanTexture(device, command_pool, registry.texture_at(int(albedo_id)))
+            for albedo_id in np.unique(albedo_ids)
         }
 
-        # static draw order: sort entity indices by (mesh ID, texture ID)
-        # so adjacent draws reuse the same vertex/index buffers and avoid
+        # static draw order: sort entity indices by (mesh ID, albedo texture
+        # ID) so adjacent draws reuse the same vertex/index buffers and avoid
         # unnecessary context changes — no per-frame sorting. np.lexsort
-        # takes its keys least-significant-first, so texture is secondary
-        order = np.lexsort((texture_ids, mesh_ids))
+        # takes its keys least-significant-first, so the texture is secondary
+        order = np.lexsort((albedo_ids, mesh_ids))
         self._draw_order = [int(entity_index) for entity_index in order]
         self._draw_meshes = [
             self._mesh_uploads[int(mesh_ids[entity_index])] for entity_index in order
