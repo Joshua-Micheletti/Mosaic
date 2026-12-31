@@ -126,9 +126,11 @@ class Engine(Closable, Runnable):
                 measure_call("Scene.update", self._scene.update, dt)
                 measure_call("EntityStore.sync", self._store.sync)
 
+                # the new size is not passed on: the driver reads the
+                # window/swapchain state itself when it rebuilds
                 size = self._platform.window.handle_resize()
                 if size is not None:
-                    self._renderer.resize(width=size[0], height=size[1])
+                    self._renderer.resize()
 
                 self._renderer.run()
 

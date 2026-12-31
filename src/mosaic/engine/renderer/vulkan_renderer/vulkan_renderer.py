@@ -182,17 +182,25 @@ class VulkanRenderer(RenderDriver):
         self._command_pool.close()
 
     @override
-    def resize(self, width: int = 0, height: int = 0) -> None:
+    def resize(self) -> None:
         """
-        Rebuild everything that depends on the swapchain after a resize.
+        Adopt the swapchain's new extent, keeping the passes alive.
 
-        Tears the old command pool, passes and render targets down, recreates
-        the swapchain with the new extent, then builds a fresh pool, targets
-        and pass set and re-records the command buffers. The GPU asset
-        uploads are *not* rebuilt: they depend only on the device, not the
-        swapchain, so they survive the resize untouched and the new passes
-        draw against them. The targets *are*: depth and MSAA images are sized
-        to the swapchain extent.
+        Ownership story: the renderer owns everything extent-dependent —
+        swapchain, command pool, render targets, the recorded command
+        buffers — while each pass owns everything extent-independent
+        (pipeline, descriptor state, UBOs, uploads). A resize therefore
+        tears down only the renderer-owned half: the swapchain is recreated,
+        the pool and targets are rebuilt for the new extent, and every pass
+        re-points its two borrowed references (see RenderStage.retarget)
+        instead of being destroyed and rebuilt.
+
+        One exception: passes size per-image state (descriptor sets, UBO
+        rings) by the swapchain's image count, and a recreated swapchain is
+        allowed to report a different one. When that happens the passes'
+        sizing would be wrong, so they fall back to a full teardown and
+        rebuild. The GPU asset uploads survive either way — they depend
+        only on the device, never the swapchain.
         """
         self._backend.wait_for_framebuffer()
         self._backend.wait_idle()
@@ -203,23 +211,35 @@ class VulkanRenderer(RenderDriver):
             self._profiler = None
         self._command_pool.close()
 
-        for render_stage in reversed(self._passes):
-            render_stage.close()
-        # the targets are closed with the passes' readers gone and before
-        # the swapchain they were sized against goes away
-        self._targets.close()
-
+        old_image_count = len(self._backend.swapchain.swapchain_images)
         self._backend.recreate_swapchain()
+        # the targets cannot outlive the swapchain they were sized against
+        # (see RenderTargets), so they go with it — before or after the
+        # passes depend on either, nothing records in between
+        self._targets.close()
         self._command_pool = VulkanCommandPool(
             self._backend.device, len(self._backend.swapchain.swapchain_images)
         )
-        # the same store and GPU assets (and the sky cubemap upload) are
-        # reused: the new passes draw against the existing uploads, no
-        # re-upload; the targets are rebuilt for the new extent
+        # the same store and GPU assets (and the sky cubemap upload) feed
+        # the passes unchanged; only the targets are rebuilt for the extent
         self._targets = RenderTargets(self._backend.device, self._backend.swapchain)
-        self._passes = self._build_passes()
-        # the new pass set may have a different shape (e.g. the sky pass
-        # appearing/disappearing), so the profiler is rebuilt against it
+
+        if len(self._backend.swapchain.swapchain_images) == old_image_count:
+            # the common path: every pass survives, re-pointed at the new
+            # swapchain and targets
+            for render_stage in self._passes:
+                render_stage.retarget(self._backend.swapchain, self._targets)
+        else:
+            # rare: the driver chose a different image count, so the
+            # per-image arrays inside the passes are mis-sized — rebuild
+            # them wholesale against the new swapchain
+            for render_stage in reversed(self._passes):
+                render_stage.close()
+            self._passes = self._build_passes()
+
+        # the profiler brackets one pair per pass per image, and the pass
+        # set's shape can change on the rebuild path (e.g. the sky pass
+        # appearing/disappearing), so it is recreated either way
         self._create_profiler()
 
         self._record_command_buffers()

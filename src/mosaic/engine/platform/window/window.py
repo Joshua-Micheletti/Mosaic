@@ -3,10 +3,9 @@
 from abc import abstractmethod
 
 from mosaic.engine.utils.lifecycle.closable import Closable
-from mosaic.engine.utils.lifecycle.resizable import Resizable
 
 
-class Window(Closable, Resizable):
+class Window(Closable):
     """Window Abstract class."""
 
     _title: str

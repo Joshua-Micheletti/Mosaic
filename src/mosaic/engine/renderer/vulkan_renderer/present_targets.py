@@ -87,10 +87,12 @@ class PresentTargets(RenderStage):
         return
 
     @override
-    def resize(self, width: int = 0, height: int = 0) -> None:
-        # nothing to resize: the renderer rebuilds every pass (and the
-        # targets themselves) on resize, and this pass holds no state
-        return
+    def retarget(self, swapchain: VulkanSwapchain, targets: RenderTargets) -> None:
+        # only the borrowed references move: this pass holds no state of
+        # its own — every handle it touches is read fresh from the
+        # (new) swapchain and targets while recording
+        self._swapchain = swapchain
+        self._targets = targets
 
     @override
     def close(self) -> None:

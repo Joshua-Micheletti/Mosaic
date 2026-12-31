@@ -96,13 +96,6 @@ class GLFWWindow(Window):
         glfw.destroy_window(self._window)
 
     @override
-    def resize(self, width: int, height: int) -> None:
-        # resizing is driven by user interaction: the framebuffer callback
-        # records new sizes and the engine polls them via handle_resize(),
-        # so there is nothing for a programmatic resize to do here
-        pass
-
-    @override
     def create_surface(self, instance_handle: int | None) -> int | None:
         surface_handle = c_void_p(0)
         result = glfw.create_window_surface(

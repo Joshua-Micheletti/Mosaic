@@ -27,5 +27,5 @@ class Renderer(Closable, Runnable, Resizable):
         self._driver.close()
 
     @override
-    def resize(self, width: int = 0, height: int = 0) -> None:
-        self._driver.resize(width, height)
+    def resize(self) -> None:
+        self._driver.resize()

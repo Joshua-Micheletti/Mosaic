@@ -245,33 +245,43 @@ class SkyPass(RenderStage):
         )
 
     @override
-    def resize(self, width: int = 0, height: int = 0) -> None:
+    def retarget(self, swapchain: VulkanSwapchain, targets: RenderTargets) -> None:
         """
-        Resize the sky pass.
+        Re-point the pass at a new swapchain and render targets on resize.
+
+        As in the scene pass, everything extent-independent (pipeline,
+        descriptor state, the sky cube mesh, the per-image sky UBOs)
+        survives: only the borrowed references move, plus the viewport/
+        scissor — the pass's sole extent-derived state.
 
         Args:
-            width (int, optional): Width of the rendering area.
-                                   If left at 0, the swapchain extent is used.
-            height (int, optional): Height of the rendering area.
-                                    If left at 0, the swapchain extent is used.
+            swapchain (VulkanSwapchain): The new swapchain to record against.
+            targets (RenderTargets): The new render targets to record into.
 
         """
-        # same viewport/scissor pattern as the scene pass (height flipped
-        # for the GL-style convention)
+        self._swapchain = swapchain
+        self._targets = targets
+        self._update_viewport_scissor()
+
+    def _update_viewport_scissor(self) -> None:
+        """
+        Refresh the viewport/scissor from the live swapchain extent.
+
+        Same construction as the scene pass's (height flipped for the
+        GL-style convention). Called at construction and on retarget().
+        """
+        extent = self._swapchain.swapchain_extent
         self._viewport = vk.VkViewport(
             x=0.0,
-            y=float(self._swapchain.swapchain_extent.height if height == 0 else height),
-            width=float(self._swapchain.swapchain_extent.width if width == 0 else width),
-            height=-float(self._swapchain.swapchain_extent.height if height == 0 else height),
+            y=float(extent.height),
+            width=float(extent.width),
+            height=-float(extent.height),
             minDepth=0.0,
             maxDepth=1.0,
         )
         self._scissor = vk.VkRect2D(
             offset=vk.VkOffset2D(x=0, y=0),
-            extent=vk.VkExtent2D(
-                width=self._swapchain.swapchain_extent.width if width == 0 else width,
-                height=self._swapchain.swapchain_extent.height if height == 0 else height,
-            ),
+            extent=extent,
         )
 
     @override
@@ -405,9 +415,9 @@ class SkyPass(RenderStage):
         self._device.device.vkDestroyShaderModule(vert_module, None)
         self._device.device.vkDestroyShaderModule(frag_module, None)
 
-        # viewport/scissor: same construction as resize() (the initial values
-        # come from the current swapchain extent)
-        self.resize()
+        # viewport/scissor: same refresh as retarget() uses (the initial
+        # values come from the current swapchain extent)
+        self._update_viewport_scissor()
 
     def _create_sky_ubos(self) -> None:
         """

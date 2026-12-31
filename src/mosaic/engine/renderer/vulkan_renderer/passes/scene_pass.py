@@ -431,35 +431,24 @@ class ScenePass(RenderStage):
             self._uploaded_model_versions[image_index] = version
 
     @override
-    def resize(self, width: int = 0, height: int = 0) -> None:
+    def retarget(self, swapchain: VulkanSwapchain, targets: RenderTargets) -> None:
         """
-        Resize the scene pass.
+        Re-point the pass at a new swapchain and render targets on resize.
+
+        Everything extent-independent survives the resize untouched: the
+        pipeline, the descriptor set layout/pool/sets and every UBO buffer
+        (they are sized by entity count, not by extent). Only the two
+        borrowed references move, plus the viewport/scissor — the pass's
+        sole extent-derived state — which is refreshed below.
 
         Args:
-            width (int, optional): Width of the rendering area.
-                                   If left at 0, the swapchain extent is used.
-            height (int, optional): Height of the rendering area.
-                                    If left at 0, the swapchain extent is used.
+            swapchain (VulkanSwapchain): The new swapchain to record against.
+            targets (RenderTargets): The new render targets to record into.
 
         """
-        # define the viewport, which represents the area of the framebuffer to render to
-        # height is flipped to account for glm opengl convention
-        self._viewport = vk.VkViewport(
-            x=0.0,
-            y=float(self._swapchain.swapchain_extent.height if height == 0 else height),
-            width=float(self._swapchain.swapchain_extent.width if width == 0 else width),
-            height=-float(self._swapchain.swapchain_extent.height if height == 0 else height),
-            minDepth=0.0,
-            maxDepth=1.0,
-        )
-        # define the scissor, which represents a filter on the area of the framebuffer to render to
-        self._scissor = vk.VkRect2D(
-            offset=vk.VkOffset2D(x=0, y=0),
-            extent=vk.VkExtent2D(
-                width=self._swapchain.swapchain_extent.width if width == 0 else width,
-                height=self._swapchain.swapchain_extent.height if height == 0 else height,
-            ),
-        )
+        self._swapchain = swapchain
+        self._targets = targets
+        self._update_viewport_scissor()
 
     @override
     def close(self) -> None:
@@ -581,20 +570,31 @@ class ScenePass(RenderStage):
         self._device.device.vkDestroyShaderModule(vert_module, None)
         self._device.device.vkDestroyShaderModule(frag_module, None)
 
-        # define the viewport, which represents the area of the framebuffer to render to
-        # height is flipped to account for opengl convention
+        # the pass's only extent-derived state; same refresh on resize
+        self._update_viewport_scissor()
+
+    def _update_viewport_scissor(self) -> None:
+        """
+        Refresh the viewport/scissor from the live swapchain extent.
+
+        The height is flipped to account for the GL-style convention the
+        pipelines were built with. Called at construction and on every
+        retarget() — nothing else in the pass depends on the extent.
+        """
+        extent = self._swapchain.swapchain_extent
+        # the viewport: the area of the framebuffer to render to
         self._viewport = vk.VkViewport(
             x=0.0,
-            y=float(self._swapchain.swapchain_extent.height),
-            width=float(self._swapchain.swapchain_extent.width),
-            height=-float(self._swapchain.swapchain_extent.height),
+            y=float(extent.height),
+            width=float(extent.width),
+            height=-float(extent.height),
             minDepth=0.0,
             maxDepth=1.0,
         )
-        # define the scissor, which represents a filter on the area of the framebuffer to render to
+        # the scissor: a filter on the area of the framebuffer to render to
         self._scissor = vk.VkRect2D(
             offset=vk.VkOffset2D(x=0, y=0),
-            extent=self._swapchain.swapchain_extent,
+            extent=extent,
         )
 
     def _create_entity_ubos(self) -> None:
