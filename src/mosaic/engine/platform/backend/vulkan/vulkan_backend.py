@@ -54,13 +54,30 @@ class VulkanBackend(Closable):
         # N is still queued for presentation
         self._MAX_FRAMES_IN_FLIGHT = 2
 
+        # Construct atomically (same unwind as Platform.__init__): if a later
+        # step raises, everything already created is closed in reverse order
+        # so the instance, surface, device and swapchain never leak
         self._window = window
         self._surface = VulkanSurface(window)
-        self._device = VulkanDevice(self._surface.instance, self._surface.surface)
-        self._swapchain = VulkanSwapchain(window.width, window.height, self._device, self._surface)
-        self._frame_sync = VulkanFrameSync(
-            self._device, self._swapchain, self._MAX_FRAMES_IN_FLIGHT
-        )
+        device: VulkanDevice | None = None
+        swapchain: VulkanSwapchain | None = None
+        frame_sync: VulkanFrameSync | None = None
+        try:
+            device = VulkanDevice(self._surface.instance, self._surface.surface)
+            self._device = device
+            swapchain = VulkanSwapchain(window.width, window.height, device, self._surface)
+            self._swapchain = swapchain
+            frame_sync = VulkanFrameSync(device, swapchain, self._MAX_FRAMES_IN_FLIGHT)
+            self._frame_sync = frame_sync
+        except BaseException:
+            if frame_sync is not None:
+                frame_sync.close()
+            if swapchain is not None:
+                swapchain.close()
+            if device is not None:
+                device.close()
+            self._surface.close()
+            raise
 
     @override
     def close(self) -> None:

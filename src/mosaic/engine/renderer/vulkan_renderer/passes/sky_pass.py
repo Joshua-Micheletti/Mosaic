@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import byref, pointer
-from functools import partial
 from typing import TYPE_CHECKING, override
 
 import vulkan_py as vk
@@ -50,7 +49,7 @@ from mosaic.engine.utils.vulkan.graphics_pipeline import (
     load_pipeline,
     make_viewport_scissor,
 )
-from mosaic.engine.utils.vulkan.memory import create_mapped_ubo, unmap_and_free_memory
+from mosaic.engine.utils.vulkan.memory import create_mapped_ubo_ring
 
 if TYPE_CHECKING:
     from _ctypes import Array
@@ -391,21 +390,12 @@ class SkyPass(RenderStage):
         The layout (and thus the size) is the camera UBO's — the pack is
         byte-identical, only the view's translation column differs.
         """
-        size = CameraUniformBuffer.SIZE
-
-        self._sky_ubos = []
-        self._sky_ubos_mapped = []
-
-        for _ in self._swapchain.swapchain_images:
-            (buffer, buffer_memory, mapped) = create_mapped_ubo(size, self._device)
-
-            self._sky_ubos.append(buffer)
-            self._sky_ubos_mapped.append(mapped)
-
-            self._gpu_objects.add(
-                buffer, lambda handle: self._device.device.vkDestroyBuffer(handle, None)
-            )
-            self._gpu_objects.add(buffer_memory, partial(unmap_and_free_memory, self._device))
+        self._sky_ubos, self._sky_ubos_mapped = create_mapped_ubo_ring(
+            self._device,
+            self._gpu_objects,
+            CameraUniformBuffer.SIZE,
+            len(self._swapchain.swapchain_images),
+        )
 
     def _create_descriptor_pool(self) -> None:
         # one set per swapchain image: one sky UBO, one cubemap view and one

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 from contextlib import contextmanager
 from ctypes import Array, byref, c_void_p
+from functools import partial
 from typing import TYPE_CHECKING
 
 import vulkan_py as vk
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
+    from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
 
 
 def find_memory_type(
@@ -277,6 +279,50 @@ def unmap_and_free_memory(device: VulkanDevice, memory: vk.VkDeviceMemory) -> No
     """
     device.device.vkUnmapMemory(memory)
     device.device.vkFreeMemory(memory, None)
+
+
+def create_mapped_ubo_ring(
+    device: VulkanDevice,
+    bag: GpuObjects,
+    size: int,
+    count: int,
+) -> tuple[list[vk.VkBuffer], list[c_void_p]]:
+    """
+    Create `count` mapped UBO buffers owned by the caller's bag.
+
+    The per-swapchain-image UBO pattern every pass follows (entity, camera,
+    lights, sky): one buffer per image so the CPU can write the acquired
+    image's buffer while older frames are still in flight. Registration is
+    part of creation — each buffer gets a destroy callback, each memory a
+    unmap-before-free callback — so no pass can forget to own them.
+
+    Args:
+        device (VulkanDevice): Vulkan device
+        bag (GpuObjects): The owner's handle bag the buffers are registered
+            with for destruction
+        size (int): Size of each buffer in bytes
+        count (int): Number of buffers (the swapchain's image count)
+
+    Returns:
+        tuple[list[vk.VkBuffer], list[c_void_p]]: The buffers and their
+            mapped pointers, both in the same order
+
+    """
+    buffers: list[vk.VkBuffer] = []
+    mapped_pointers: list[c_void_p] = []
+
+    for _ in range(count):
+        (buffer, buffer_memory, mapped) = create_mapped_ubo(size, device)
+
+        buffers.append(buffer)
+        mapped_pointers.append(mapped)
+
+        # the memory entry unmaps before freeing, since mapped memory must
+        # not be freed while mapped
+        bag.add(buffer, lambda handle: device.device.vkDestroyBuffer(handle, None))
+        bag.add(buffer_memory, partial(unmap_and_free_memory, device))
+
+    return (buffers, mapped_pointers)
 
 
 def load_data_to_buffer(

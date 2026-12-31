@@ -30,51 +30,58 @@ class Engine(Closable, Runnable):
 
     def __init__(self) -> None:
         self._platform = Platform()
-        # the composition layer owns the resource table and the entity data
-        # (see scene-ownership.md): the registry interns the scene's
-        # string IDs (files → IDs → assets), and the store owns every
-        # entity's transform state, resource IDs and packed matrices. The
-        # renderer borrows the store and the registry — a future backend
-        # consumes the same data (API-agnostic assets, no backend types).
-        # All scene-side logic lives behind the Scene ABC
-        # (core/scene/scene.py): a scene describes the starting situation
-        # and writes new state each frame; the engine only hands it the
-        # elapsed time.
-        self._assets = AssetRegistry()
-        self._store = EntityStore(self._assets)
-        # the scene: the engine only knows the Scene ABC — the concrete
-        # scene below is swapped here when testing (TestScene exercises the
-        # authoring API; DemoScene is the big grid scene)
-        self._scene: Scene = TestScene(self._store, self._assets)
-        # the composition layer owns the camera too: it is backend-agnostic
-        # state (orientation + view/projection matrices), borrowed by the
-        # renderer and read by the scene pass each frame. The initial
-        # orientation reproduces the previous hardcoded lookAt: from
-        # (2, 2, 2) toward the origin, Z-up (see camera.py)
-        self._camera = Camera(position=glm.vec3(2.0, 2.0, 2.0))
-        self._camera.look_at(glm.vec3(0.0, 0.0, 0.0))
-        # mouse-look needs the cursor out of the way: grab it so movement
-        # keeps arriving at the window edges (GLFW hides it in this mode).
-        # ALT toggles this (see run()); the engine mirrors the state since
-        # the window doesn't expose it
-        self._cursor_grabbed = True
-        self._platform.window.set_cursor_grabbed(True)
-        self._renderer = Renderer(
-            driver=VulkanRenderer(
-                self._platform.backend,
-                self._store,
-                self._assets,
-                self._camera,
-                # the scene's declared lights: borrowed by the renderer and
-                # repacked into the scene pass's per-image lights UBO each
-                # frame (lights may move any frame)
-                self._scene.lights,
-                # the scene's sky: the registry name of its sky cubemap
-                # (None when the scene declares no sky); the renderer
-                # resolves it and the sky pass draws it after the scene
-                self._scene.sky_cubemap_name,
+        # Construct atomically (same unwind as Platform.__init__): if any
+        # step below raises, the platform is closed so the window, GLFW and
+        # Vulkan state it owns never leak
+        try:
+            # the composition layer owns the resource table and the entity data
+            # (see scene-ownership.md): the registry interns the scene's
+            # string IDs (files → IDs → assets), and the store owns every
+            # entity's transform state, resource IDs and packed matrices. The
+            # renderer borrows the store and the registry — a future backend
+            # consumes the same data (API-agnostic assets, no backend types).
+            # All scene-side logic lives behind the Scene ABC
+            # (core/scene/scene.py): a scene describes the starting situation
+            # and writes new state each frame; the engine only hands it the
+            # elapsed time.
+            self._assets = AssetRegistry()
+            self._store = EntityStore(self._assets)
+            # the scene: the engine only knows the Scene ABC — the concrete
+            # scene below is swapped here when testing (TestScene exercises the
+            # authoring API; DemoScene is the big grid scene)
+            self._scene: Scene = TestScene(self._store, self._assets)
+            # the composition layer owns the camera too: it is backend-agnostic
+            # state (orientation + view/projection matrices), borrowed by the
+            # renderer and read by the scene pass each frame. The initial
+            # orientation reproduces the previous hardcoded lookAt: from
+            # (2, 2, 2) toward the origin, Z-up (see camera.py)
+            self._camera = Camera(position=glm.vec3(2.0, 2.0, 2.0))
+            self._camera.look_at(glm.vec3(0.0, 0.0, 0.0))
+            # mouse-look needs the cursor out of the way: grab it so movement
+            # keeps arriving at the window edges (GLFW hides it in this mode).
+            # ALT toggles this (see run()); the engine mirrors the state since
+            # the window doesn't expose it
+            self._cursor_grabbed = True
+            self._platform.window.set_cursor_grabbed(True)
+            self._renderer = Renderer(
+                driver=VulkanRenderer(
+                    self._platform.backend,
+                    self._store,
+                    self._assets,
+                    self._camera,
+                    # the scene's declared lights: borrowed by the renderer and
+                    # repacked into the scene pass's per-image lights UBO each
+                    # frame (lights may move any frame)
+                    self._scene.lights,
+                    # the scene's sky: the registry name of its sky cubemap
+                    # (None when the scene declares no sky); the renderer
+                    # resolves it and the sky pass draws it after the scene
+                    self._scene.sky_cubemap_name,
+                )
             )
-        )
+        except BaseException:
+            self._platform.close()
+            raise
 
     @override
     def run(self) -> None:

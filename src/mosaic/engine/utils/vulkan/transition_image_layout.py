@@ -26,6 +26,8 @@ def transition_image_layout(
     image_aspect: vk.VkImageAspectFlagBits = vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
     base_mip_level: int = 0,
     mip_levels: int = 1,
+    base_array_layer: int = 0,
+    layer_count: int = 1,
 ) -> None:
     """
     Record an image layout transition into a command buffer.
@@ -42,6 +44,10 @@ def transition_image_layout(
             one level at a time
         mip_levels (int): Number of mip levels covered, counting from
             `base_mip_level`
+        base_array_layer (int): First array layer covered (0 for plain 2D
+            images)
+        layer_count (int): Number of array layers covered — a cubemap
+            transitions all six faces as one unit
 
     """
     image_barrier = vk.VkImageMemoryBarrier2(
@@ -58,8 +64,8 @@ def transition_image_layout(
             aspectMask=image_aspect,
             baseMipLevel=base_mip_level,
             levelCount=mip_levels,
-            baseArrayLayer=0,
-            layerCount=1,
+            baseArrayLayer=base_array_layer,
+            layerCount=layer_count,
         ),
     )
     dependency_info = vk.VkDependencyInfo(

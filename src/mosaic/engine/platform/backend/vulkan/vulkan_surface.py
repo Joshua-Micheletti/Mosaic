@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, override
 import glfw
 import vulkan_py as vk
 
+from mosaic.engine.utils.config import get_config
 from mosaic.engine.utils.lifecycle.closable import Closable
 from mosaic.engine.utils.vulkan.debug import check
 
@@ -24,7 +25,7 @@ class VulkanSurface(Closable):
     _instance_handle: vk.VkInstance
     _instance: vk.Instance
     _debug_callback_fn: Unknown
-    _debug_messenger: vk.VkDebugUtilsMessengerEXT
+    _debug_messenger: vk.VkDebugUtilsMessengerEXT | None
     _surface: vk.VkSurfaceKHR
 
     @property
@@ -44,7 +45,8 @@ class VulkanSurface(Closable):
     def close(self) -> None:
         """Closing routine."""
         self._instance.vkDestroySurfaceKHR(self._surface, None)
-        self._instance.vkDestroyDebugUtilsMessengerEXT(self._debug_messenger, None)
+        if self._debug_messenger is not None:
+            self._instance.vkDestroyDebugUtilsMessengerEXT(self._debug_messenger, None)
         self._instance.vkDestroyInstance(None)
 
     def _init_instance(self) -> None:
@@ -60,30 +62,38 @@ class VulkanSurface(Closable):
             apiVersion=(1 << 22) | (4 << 12),  # This tells Vulkan that we'll use API version 1.4
         )
 
-        # format the extension list in bytes and add the debug utils
+        # the validation layer and the debug messenger are development
+        # tools: they only exist under --verbose, so an end-user launch
+        # never pays the layer lookup (and its WARNING fallback) nor the
+        # messenger setup. Verbose is also the only mode that logs
+        # validation messages at all (see _debug_callback).
+        validation = get_config().verbose
+
+        # format the extension list in bytes, plus the debug utils when it
+        # is enabled (the messenger below needs it)
         exts_bytes = [ext.encode("utf-8") for ext in extensions]
-        exts_bytes.append(b"VK_EXT_debug_utils")
+        if validation:
+            exts_bytes.append(b"VK_EXT_debug_utils")
         ext_array = (c_char_p * len(exts_bytes))(*exts_bytes)
 
-        # create the list of layers in bytes
-        layer_bytes = [b"VK_LAYER_KHRONOS_validation"]
-        layer_arr = (c_char_p * len(layer_bytes))(*layer_bytes)
-
-        # create the info for the instance
+        # create the info for the instance (no layers unless validation)
         create_info = vk.VkInstanceCreateInfo(
             pApplicationInfo=pointer(app_info),
             enabledExtensionCount=len(exts_bytes),
             ppEnabledExtensionNames=ext_array,
-            enabledLayerCount=len(layer_bytes),
-            ppEnabledLayerNames=layer_arr,
         )
+        if validation:
+            # create the list of layers in bytes
+            layer_bytes = [b"VK_LAYER_KHRONOS_validation"]
+            create_info.enabledLayerCount = len(layer_bytes)
+            create_info.ppEnabledLayerNames = (c_char_p * len(layer_bytes))(*layer_bytes)
 
         # create the actual instance with the provided info
         self._instance_handle = vk.VkInstance()
 
         result = vk.vkCreateInstance(byref(create_info), None, byref(self._instance_handle))
 
-        if result != vk.VkResult.VK_SUCCESS:
+        if result != vk.VkResult.VK_SUCCESS and validation:
             # most likely VK_ERROR_LAYER_NOT_PRESENT - SDK's validation layer not installed
             logger.warning(
                 "Instance creation with validation failed (%s), retrying without it", result
@@ -98,6 +108,12 @@ class VulkanSurface(Closable):
         self._instance = vk.Instance(self._instance_handle)
 
     def _init_debug(self) -> None:
+        # the messenger exists only in verbose mode (see _init_instance):
+        # without the validation layer there are no messages worth routing
+        if not get_config().verbose:
+            self._debug_messenger = None
+            return
+
         # Keep this CFUNCTYPE instance alive on self - if it gets garbage
         # collected, Vulkan is left holding a dangling function pointer and
         # will crash the next time a validation message fires.

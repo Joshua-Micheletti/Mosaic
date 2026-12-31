@@ -261,7 +261,7 @@ class EntityStore:
         # hold a valid matrix for every entity (the renderer's initial
         # fill copies it wholesale, and rows that never move are never
         # recomposed again)
-        self._compose_into(np.arange(start, count))
+        self._compose_into(np.arange(start, start + count))
 
         # the snapshots start out "already published" for the new rows —
         # the first sync must not see the placement itself as dirty

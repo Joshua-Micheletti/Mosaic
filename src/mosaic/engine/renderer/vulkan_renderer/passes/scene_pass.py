@@ -15,7 +15,6 @@ from __future__ import annotations
 import ctypes
 import logging
 from ctypes import byref, pointer
-from functools import partial
 from typing import TYPE_CHECKING, Any, override
 
 import numpy as np
@@ -39,7 +38,7 @@ from mosaic.engine.utils.vulkan.graphics_pipeline import (
     load_pipeline,
     make_viewport_scissor,
 )
-from mosaic.engine.utils.vulkan.memory import create_mapped_ubo, unmap_and_free_memory
+from mosaic.engine.utils.vulkan.memory import create_mapped_ubo_ring
 from mosaic.engine.utils.vulkan.transition_image_layout import (
     ImageLayoutTransition,
     transition_image_layout,
@@ -608,21 +607,9 @@ class ScenePass(RenderStage):
         buffer_size = max(entity_count * self._entity_ubo_stride, entity_size)
 
         image_count = len(self._swapchain.swapchain_images)
-        self._entity_ubos = []
-        self._entity_ubos_mapped = []
-
-        for _ in range(image_count):
-            (buffer, buffer_memory, mapped) = create_mapped_ubo(buffer_size, self._device)
-
-            self._entity_ubos.append(buffer)
-            self._entity_ubos_mapped.append(mapped)
-
-            # register the buffer with the bag; the memory entry unmaps before
-            # freeing, since mapped memory must not be freed while mapped
-            self._gpu_objects.add(
-                buffer, lambda handle: self._device.device.vkDestroyBuffer(handle, None)
-            )
-            self._gpu_objects.add(buffer_memory, partial(unmap_and_free_memory, self._device))
+        self._entity_ubos, self._entity_ubos_mapped = create_mapped_ubo_ring(
+            self._device, self._gpu_objects, buffer_size, image_count
+        )
 
         # initial fill: every image's buffer starts as a copy of the store's
         # packed matrices (a strided numpy copy, one call per image) plus the
@@ -649,21 +636,12 @@ class ScenePass(RenderStage):
         each image gets its own copy (2-3 frames in flight) and update()
         writes only the acquired image's buffer.
         """
-        size = CameraUniformBuffer.SIZE
-
-        self._camera_ubos = []
-        self._camera_ubos_mapped = []
-
-        for _ in self._swapchain.swapchain_images:
-            (buffer, buffer_memory, mapped) = create_mapped_ubo(size, self._device)
-
-            self._camera_ubos.append(buffer)
-            self._camera_ubos_mapped.append(mapped)
-
-            self._gpu_objects.add(
-                buffer, lambda handle: self._device.device.vkDestroyBuffer(handle, None)
-            )
-            self._gpu_objects.add(buffer_memory, partial(unmap_and_free_memory, self._device))
+        self._camera_ubos, self._camera_ubos_mapped = create_mapped_ubo_ring(
+            self._device,
+            self._gpu_objects,
+            CameraUniformBuffer.SIZE,
+            len(self._swapchain.swapchain_images),
+        )
 
     def _create_lights_ubos(self) -> None:
         """
@@ -675,21 +653,12 @@ class ScenePass(RenderStage):
         the pack is small (MAX_LIGHTS slots + a count), so there is no
         version gate like the entity matrices'.
         """
-        size = LightsUniformBuffer.SIZE
-
-        self._lights_ubos = []
-        self._lights_ubos_mapped = []
-
-        for _ in self._swapchain.swapchain_images:
-            (buffer, buffer_memory, mapped) = create_mapped_ubo(size, self._device)
-
-            self._lights_ubos.append(buffer)
-            self._lights_ubos_mapped.append(mapped)
-
-            self._gpu_objects.add(
-                buffer, lambda handle: self._device.device.vkDestroyBuffer(handle, None)
-            )
-            self._gpu_objects.add(buffer_memory, partial(unmap_and_free_memory, self._device))
+        self._lights_ubos, self._lights_ubos_mapped = create_mapped_ubo_ring(
+            self._device,
+            self._gpu_objects,
+            LightsUniformBuffer.SIZE,
+            len(self._swapchain.swapchain_images),
+        )
 
     def _entity_slice_view(self, image_index: int) -> np.ndarray:
         """

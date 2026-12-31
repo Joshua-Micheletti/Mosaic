@@ -262,6 +262,12 @@ def create_sampler(
     *,
     max_lod: float,
     anisotropic: bool,
+    mag_filter: int = vk.VkFilter.VK_FILTER_LINEAR,
+    min_filter: int = vk.VkFilter.VK_FILTER_LINEAR,
+    mip_mode: int = vk.VkSamplerMipmapMode.VK_SAMPLER_MIPMAP_MODE_LINEAR,
+    address_u: int = vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
+    address_v: int = vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
+    address_w: int = vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
 ) -> vk.VkSampler:
     """
     Create a linear-filtering sampler and register it with the owner's bag.
@@ -271,6 +277,10 @@ def create_sampler(
     anisotropy is on — everything else was identical. Registering here means
     no caller can forget to destroy the sampler: it goes into the same
     GpuObjects bag as its image, so close() frees it in the safe order.
+
+    The filter and addressing defaults below are the current linear/REPEAT
+    behavior; they are keyword-only so a future backend-agnostic caller can
+    opt into nearest/CLAMP_TO_EDGE without touching every call site.
 
     Args:
         device (VulkanDevice): Vulkan device wrapper object
@@ -282,6 +292,14 @@ def create_sampler(
         anisotropic (bool): Enable anisotropic filtering at the GPU's
             maximum supported ratio (a cubemap samples directions, so it
             has nothing to sharpen and passes False)
+        mag_filter (int): Filter used when magnifying (VkFilter)
+        min_filter (int): Filter used when minifying (VkFilter; LINEAR
+            implies mip filtering — pair it with mip_mode accordingly)
+        mip_mode (int): Mipmap interpolation mode (VkSamplerMipmapMode)
+        address_u (int): Wrap mode for the U coordinate (VkSamplerAddressMode)
+        address_v (int): Wrap mode for the V coordinate (VkSamplerAddressMode)
+        address_w (int): Wrap mode for the W coordinate — only matters for
+            3D textures (VkSamplerAddressMode)
 
     Returns:
         vk.VkSampler: The created sampler, already registered with the bag
@@ -297,17 +315,17 @@ def create_sampler(
         max_anisotropy = 1.0
 
     sampler_info = vk.VkSamplerCreateInfo(
-        magFilter=vk.VkFilter.VK_FILTER_LINEAR,
-        minFilter=vk.VkFilter.VK_FILTER_LINEAR,
-        mipmapMode=vk.VkSamplerMipmapMode.VK_SAMPLER_MIPMAP_MODE_LINEAR,
+        magFilter=mag_filter,
+        minFilter=min_filter,
+        mipmapMode=mip_mode,
         mipLodBias=0.0,
         minLod=0.0,
         maxLod=max_lod,
-        addressModeU=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
-        addressModeV=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        addressModeU=address_u,
+        addressModeV=address_v,
         # cubemap addressing is direction-based; W only matters for 3D
-        # textures, REPEAT keeps it well-defined everywhere
-        addressModeW=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        # textures, REPEAT (the default) keeps it well-defined everywhere
+        addressModeW=address_w,
         anisotropyEnable=anisotropy_enable,
         maxAnisotropy=max_anisotropy,
         compareEnable=vk.VK_FALSE,
