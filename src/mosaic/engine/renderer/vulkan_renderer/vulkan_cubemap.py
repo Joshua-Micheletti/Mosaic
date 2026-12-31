@@ -13,10 +13,10 @@ from mosaic.engine.utils.vulkan.debug import check
 from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
 from mosaic.engine.utils.vulkan.memory import (
     begin_single_time_commands,
-    create_buffer,
     end_single_time_commands,
     find_memory_type,
     load_data_to_buffer,
+    staging_buffer,
 )
 
 if TYPE_CHECKING:
@@ -146,94 +146,91 @@ class VulkanCubemap(Closable):
     ) -> None:
         """Copy the six faces into the image in one submit, then leave it shader-readable."""
         # one staging buffer holding all six faces back to back; it only has
-        # to live long enough for the copy below
+        # to live long enough for the copy below — the context manager
+        # destroys it even if anything in between raises
         data = b"".join(face.image.tobytes() for face in cubemap.faces)
-        staging_buffer, staging_memory = create_buffer(
-            data_length=len(data),
-            device=device,
-            usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-            | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        )
-        load_data_to_buffer(data, device, staging_memory)
+        with staging_buffer(
+            device,
+            len(data),
+            vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        ) as (staging, staging_memory):
+            load_data_to_buffer(data, device, staging_memory)
 
-        # one region per layer: region i reads face i's slice of the buffer
-        # and writes it to array layer i (the cube order +X, -X, +Y, -Y, +Z, -Z).
-        # the ctypes array is filled element by element: a vulkan-py
-        # Structure constructor treats its first positional argument as a
-        # source instance to copy from, so the list cannot be passed to it
-        regions = (vk.VkBufferImageCopy * CUBE_FACE_COUNT)()
-        for index in range(CUBE_FACE_COUNT):
-            regions[index] = vk.VkBufferImageCopy(
-                bufferOffset=index * face_size,
-                bufferRowLength=0,  # tightly packed — the default
-                bufferImageHeight=0,
-                imageSubresource=vk.VkImageSubresourceLayers(
+            # one region per layer: region i reads face i's slice of the buffer
+            # and writes it to array layer i (the cube order +X, -X, +Y, -Y, +Z, -Z).
+            # the ctypes array is filled element by element: a vulkan-py
+            # Structure constructor treats its first positional argument as a
+            # source instance to copy from, so the list cannot be passed to it
+            regions = (vk.VkBufferImageCopy * CUBE_FACE_COUNT)()
+            for index in range(CUBE_FACE_COUNT):
+                regions[index] = vk.VkBufferImageCopy(
+                    bufferOffset=index * face_size,
+                    bufferRowLength=0,  # tightly packed — the default
+                    bufferImageHeight=0,
+                    imageSubresource=vk.VkImageSubresourceLayers(
+                        aspectMask=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
+                        mipLevel=0,
+                        baseArrayLayer=index,
+                        layerCount=1,
+                    ),
+                    imageOffset=vk.VkOffset3D(x=0, y=0, z=0),
+                    imageExtent=vk.VkExtent3D(width=width, height=height, depth=1),
+                )
+
+            command_buffers = begin_single_time_commands(command_pool, device)
+
+            # the whole cube transitions together: one barrier covering all six
+            # layers is cheaper than six per-layer barriers, and the layers are
+            # only ever touched as one unit anyway
+            barrier = vk.VkImageMemoryBarrier2(
+                srcStageMask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                dstStageMask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                srcAccessMask=vk.VkAccessFlagBits2.VK_ACCESS_2_NONE,
+                dstAccessMask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                oldLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED,
+                newLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                srcQueueFamilyIndex=vk.VK_QUEUE_FAMILY_IGNORED,
+                dstQueueFamilyIndex=vk.VK_QUEUE_FAMILY_IGNORED,
+                image=self._cubemap_image,
+                subresourceRange=vk.VkImageSubresourceRange(
                     aspectMask=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
-                    mipLevel=0,
-                    baseArrayLayer=index,
-                    layerCount=1,
+                    baseMipLevel=0,
+                    levelCount=1,
+                    baseArrayLayer=0,
+                    layerCount=CUBE_FACE_COUNT,
                 ),
-                imageOffset=vk.VkOffset3D(x=0, y=0, z=0),
-                imageExtent=vk.VkExtent3D(width=width, height=height, depth=1),
+            )
+            dependency_info = vk.VkDependencyInfo(
+                imageMemoryBarrierCount=1,
+                pImageMemoryBarriers=pointer(barrier),
+            )
+            device.device.vkCmdPipelineBarrier2(command_buffers[0], byref(dependency_info))
+
+            device.device.vkCmdCopyBufferToImage(
+                command_buffers[0],
+                staging,
+                self._cubemap_image,
+                vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                CUBE_FACE_COUNT,
+                regions,
             )
 
-        command_buffers = begin_single_time_commands(command_pool, device)
+            # transfer done: hand the cube over to fragment sampling
+            barrier.oldLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+            barrier.newLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            barrier.srcStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT
+            barrier.dstStageMask = (
+                vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+            )
+            barrier.srcAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT
+            barrier.dstAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_SHADER_READ_BIT
+            dependency_info = vk.VkDependencyInfo(
+                imageMemoryBarrierCount=1,
+                pImageMemoryBarriers=pointer(barrier),
+            )
+            device.device.vkCmdPipelineBarrier2(command_buffers[0], byref(dependency_info))
 
-        # the whole cube transitions together: one barrier covering all six
-        # layers is cheaper than six per-layer barriers, and the layers are
-        # only ever touched as one unit anyway
-        barrier = vk.VkImageMemoryBarrier2(
-            srcStageMask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-            dstStageMask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            srcAccessMask=vk.VkAccessFlagBits2.VK_ACCESS_2_NONE,
-            dstAccessMask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            oldLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED,
-            newLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            srcQueueFamilyIndex=vk.VK_QUEUE_FAMILY_IGNORED,
-            dstQueueFamilyIndex=vk.VK_QUEUE_FAMILY_IGNORED,
-            image=self._cubemap_image,
-            subresourceRange=vk.VkImageSubresourceRange(
-                aspectMask=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
-                baseMipLevel=0,
-                levelCount=1,
-                baseArrayLayer=0,
-                layerCount=CUBE_FACE_COUNT,
-            ),
-        )
-        dependency_info = vk.VkDependencyInfo(
-            imageMemoryBarrierCount=1,
-            pImageMemoryBarriers=pointer(barrier),
-        )
-        device.device.vkCmdPipelineBarrier2(command_buffers[0], byref(dependency_info))
-
-        device.device.vkCmdCopyBufferToImage(
-            command_buffers[0],
-            staging_buffer,
-            self._cubemap_image,
-            vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            CUBE_FACE_COUNT,
-            regions,
-        )
-
-        # transfer done: hand the cube over to fragment sampling
-        barrier.oldLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-        barrier.newLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        barrier.srcStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT
-        barrier.dstStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
-        barrier.srcAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT
-        barrier.dstAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_SHADER_READ_BIT
-        dependency_info = vk.VkDependencyInfo(
-            imageMemoryBarrierCount=1,
-            pImageMemoryBarriers=pointer(barrier),
-        )
-        device.device.vkCmdPipelineBarrier2(command_buffers[0], byref(dependency_info))
-
-        end_single_time_commands(command_buffers, device, command_pool)
-
-        # the staging buffer is no longer needed once the pixels are on the GPU
-        device.device.vkDestroyBuffer(staging_buffer, None)
-        device.device.vkFreeMemory(staging_memory, None)
+            end_single_time_commands(command_buffers, device, command_pool)
 
     def _create_view(self, device: VulkanDevice) -> None:
         """Create the cube image view covering all six layers."""

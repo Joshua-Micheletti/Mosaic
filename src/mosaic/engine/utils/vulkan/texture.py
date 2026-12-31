@@ -12,10 +12,10 @@ from mosaic.engine.utils.vulkan.debug import check
 from mosaic.engine.utils.vulkan.memory import (
     begin_single_time_commands,
     copy_buffer_to_image,
-    create_buffer,
     end_single_time_commands,
     find_memory_type,
     load_data_to_buffer,
+    staging_buffer,
 )
 
 if TYPE_CHECKING:
@@ -294,55 +294,49 @@ def create_texture_from_image(
         usage |= vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSFER_SRC_BIT
 
     # create a host-visible staging buffer holding the CPU-side pixels; it
-    # only has to live long enough for the copy into the GPU image below
-    staging_buffer, staging_memory = create_buffer(
-        data_length=image.size,
-        device=device,
-        usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-        | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    )
-
-    load_data_to_buffer(data=image.data, device=device, buffer_memory=staging_memory)
-
-    texture_image, texture_image_view, texture_image_memory = create_texture(
+    # only has to live long enough for the copy into the GPU image below —
+    # the context manager destroys it even if anything in between raises
+    with staging_buffer(
         device,
-        image.width,
-        image.height,
-        tiling,
-        usage,
-        memory_properties,
-        image_format,
-        mip_levels=mip_levels,
-    )
+        image.size,
+        vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    ) as (staging, staging_memory):
+        load_data_to_buffer(data=image.data, device=device, buffer_memory=staging_memory)
 
-    copy_buffer_to_image(
-        device=device,
-        command_pool=command_pool,
-        buffer=staging_buffer,
-        image=texture_image,
-        width=image.width,
-        height=image.height,
-        mip_levels=mip_levels,
-        transition_to_shader_read=mip_levels == 1,
-    )
-
-    # generate the mipmaps for the texture
-    if mip_levels > 1:
-        command_buffers = begin_single_time_commands(command_pool, device)
-        generate_mipmaps(
+        texture_image, texture_image_view, texture_image_memory = create_texture(
             device,
-            command_buffers[0],
-            texture_image,
             image.width,
             image.height,
-            mip_levels,
+            tiling,
+            usage,
+            memory_properties,
+            image_format,
+            mip_levels=mip_levels,
         )
-        end_single_time_commands(command_buffers, device, command_pool)
 
-    # the staging buffer is no longer needed once the pixels are on the GPU
-    device.device.vkDestroyBuffer(staging_buffer, None)
-    device.device.vkFreeMemory(staging_memory, None)
+        copy_buffer_to_image(
+            device=device,
+            command_pool=command_pool,
+            buffer=staging,
+            image=texture_image,
+            width=image.width,
+            height=image.height,
+            mip_levels=mip_levels,
+            transition_to_shader_read=mip_levels == 1,
+        )
+
+        # generate the mipmaps for the texture
+        if mip_levels > 1:
+            command_buffers = begin_single_time_commands(command_pool, device)
+            generate_mipmaps(
+                device,
+                command_buffers[0],
+                texture_image,
+                image.width,
+                image.height,
+                mip_levels,
+            )
+            end_single_time_commands(command_buffers, device, command_pool)
 
     return texture_image, texture_image_view, texture_image_memory
 

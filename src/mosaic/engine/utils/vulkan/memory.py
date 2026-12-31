@@ -1,6 +1,9 @@
 """Vulkan memory utilities."""
 
+from __future__ import annotations
+
 import ctypes
+from contextlib import contextmanager
 from ctypes import Array, byref, c_void_p
 from typing import TYPE_CHECKING
 
@@ -13,6 +16,8 @@ from mosaic.engine.utils.vulkan.transition_image_layout import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
 
 
@@ -51,38 +56,32 @@ def create_and_fill_gpu_buffer(
         tuple[vk.VkBuffer, vk.VkDeviceMemory]: The buffer and memory created
 
     """
-    # create a temporary staging buffer with memory that is visibile by the CPU
-    (staging_buffer, staging_buffer_memory) = create_buffer(
-        data_length=len(data),
-        device=device,
-        usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-        | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    )
+    # the staging buffer only has to live long enough for the copy below;
+    # the context manager destroys it even if anything in between raises
+    with staging_buffer(
+        device,
+        len(data),
+        vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    ) as (staging, staging_memory):
+        # load the data to the staging buffer CPU wise
+        load_data_to_buffer(data, device, staging_memory)
 
-    # load the data to the staging buffer CPU wise
-    load_data_to_buffer(data, device, staging_buffer_memory)
+        # create the GPU-side buffer, optimized for the GPU and invisible to the CPU
+        (buffer, buffer_memory) = create_buffer(
+            data_length=len(data),
+            device=device,
+            usage=usage | vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        )
 
-    # create the GPU-side buffer, optimized for the GPU and invisible to the CPU
-    (buffer, buffer_memory) = create_buffer(
-        data_length=len(data),
-        device=device,
-        usage=usage | vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-    )
-
-    # copy the data from the CPU buffer to the GPU buffer
-    copy_buffer(
-        source=staging_buffer,
-        destination=buffer,
-        size=len(data),
-        device=device,
-        command_pool=command_pool,
-    )
-
-    # destroy the temporary staging buffer
-    device.device.vkDestroyBuffer(staging_buffer, None)
-    device.device.vkFreeMemory(staging_buffer_memory, None)
+        # copy the data from the CPU buffer to the GPU buffer
+        copy_buffer(
+            source=staging,
+            destination=buffer,
+            size=len(data),
+            device=device,
+            command_pool=command_pool,
+        )
 
     return (buffer, buffer_memory)
 
@@ -153,6 +152,54 @@ def create_buffer(
     )
 
     return (buffer, buffer_memory)
+
+
+@contextmanager
+def staging_buffer(
+    device: VulkanDevice,
+    length: int,
+    usage: int,
+) -> Generator[tuple[vk.VkBuffer, vk.VkDeviceMemory]]:
+    """
+    Create a host-visible staging buffer, yield it, and always destroy it.
+
+    Feeding CPU data to the GPU needs a temporary host-visible buffer that
+    only lives as long as the copy out of it. Hand-copying the
+    create + load + copy + destroy pattern leaks the buffer and its memory
+    whenever anything between creation and destruction raises; the
+    context manager runs the destroy on every exit path, exception
+    included.
+
+    The caller loads its data through ``load_data_to_buffer`` and reads
+    the buffer through commands flagged with ``usage`` before the block
+    ends (the copy helpers wait for the GPU, so nothing is still reading
+    the staging memory when the block exits).
+
+    Args:
+        device (VulkanDevice): Vulkan device
+        length (int): Buffer size in bytes
+        usage (int): Vulkan buffer usage flags — TRANSFER_SRC for upload
+            paths, TRANSFER_DST for a future readback path
+
+    Yields:
+        tuple[vk.VkBuffer, vk.VkDeviceMemory]: The staging buffer and its
+            memory, valid only until the with-block ends
+
+    """
+    (buffer, buffer_memory) = create_buffer(
+        data_length=length,
+        device=device,
+        usage=usage,
+        properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+        | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    )
+
+    try:
+        yield (buffer, buffer_memory)
+    finally:
+        # unmap is not needed: load_data_to_buffer() maps and unmaps itself
+        device.device.vkDestroyBuffer(buffer, None)
+        device.device.vkFreeMemory(buffer_memory, None)
 
 
 def create_mapped_ubo(
