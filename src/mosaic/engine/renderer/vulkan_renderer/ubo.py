@@ -12,11 +12,11 @@ The UBOs are split by how often they change (see ``ScenePass``):
   it once at pass creation and never again;
 * one **camera** UBO per swapchain image (binding 1) — view + projection,
   one buffer because they always change together (the camera moves every
-  frame), per-image because several frames are in flight at once;
+  frame), per-image because several frames are in flight at once. The sky
+  pass reuses this exact layout for its own per-image buffer, with the
+  view matrix's translation column zeroed (rotation-only view);
 * one **lights** UBO per swapchain image (binding 3) — the scene's
-  declared point lights, packed every frame (lights may move every frame);
-* one **sky** UBO per swapchain image — the rotation-only view + projection
-  the sky pass draws its far-plane cube with (same layout as the camera's).
+  declared point lights, packed every frame (lights may move every frame).
 
 Every struct here mirrors its Slang declaration byte for byte, and every
 field slot carries a real property — the vec3s are grouped so the trailing
@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -46,6 +46,12 @@ MAX_LIGHTS = 16
 # material's surface parameters begin (ScenePass writes the two halves
 # separately: matrices per frame, parameters once)
 MODEL_MATRIX_BYTES = 64
+
+# struct format strings — each is the byte-for-byte mirror of its Slang
+# declaration, and the single source of truth for both to_bytes() and the
+# class's SIZE constant (descriptor ranges, buffer strides)
+_ENTITY_FORMAT = "<24f"
+_CAMERA_FORMAT = "<32f"
 
 
 def _flatten(matrix: glm.mat4) -> tuple[float, ...]:
@@ -79,10 +85,14 @@ class EntityUniformBuffer:
     metallic: float
     emissive: glm.vec3
 
+    # the packed struct's byte size — part of the shader contract; the
+    # descriptor stride derives from it, never from a template instance
+    SIZE: ClassVar[int] = struct.calcsize(_ENTITY_FORMAT)
+
     def to_bytes(self) -> bytes:
         """Pack into GPU readable bytes: 24 floats, column-major matrix first."""
         return struct.pack(
-            "<24f",
+            _ENTITY_FORMAT,
             *_flatten(self.model),
             self.base_color.x,
             self.base_color.y,
@@ -98,40 +108,27 @@ class EntityUniformBuffer:
 @dataclass(slots=True)
 class CameraUniformBuffer:
     """
-    Per-swapchain-image camera (binding 1): view + projection = 128 bytes.
+    Per-swapchain-image camera UBO (binding 1): view + projection = 128 bytes.
 
     One buffer because view and projection always change together (the
     camera owns both), so they share a single per-image upload. Only the
     vertex stage reads it — the flat shading model needs no eye position.
+
+    SkyPass reuses this exact layout for its own per-image buffer: the
+    same view+projection pack, with the view matrix's translation column
+    zeroed (the sky cube rotates with the camera but never translates with
+    it — see the sky pass's docstring). The layout is the same, so this
+    one class owns it and a layout change happens here exactly once.
     """
 
     view: glm.mat4
     proj: glm.mat4
 
-    def to_bytes(self) -> bytes:
-        """Pack into GPU readable bytes: 32 floats, column-major matrices first."""
-        return struct.pack("<32f", *_flatten(self.view), *_flatten(self.proj))
-
-
-@dataclass(slots=True)
-class SkyUniformBuffer:
-    """
-    Per-swapchain-image sky (binding 0): rotation-only view + projection = 128 bytes.
-
-    Same 128-byte layout as ``CameraUniformBuffer`` (view + projection, both
-    matrices read by the vertex stage only) — but the view matrix is the
-    camera's with its translation column zeroed: the skybox cube is drawn at
-    the far plane and must rotate with the camera yet never translate with
-    it, so a sky drawn "at infinity" stays put as the camera flies. The
-    SkyPass builds this from the camera every frame.
-    """
-
-    view: glm.mat4
-    proj: glm.mat4
+    SIZE: ClassVar[int] = struct.calcsize(_CAMERA_FORMAT)
 
     def to_bytes(self) -> bytes:
         """Pack into GPU readable bytes: 32 floats, column-major matrices first."""
-        return struct.pack("<32f", *_flatten(self.view), *_flatten(self.proj))
+        return struct.pack(_CAMERA_FORMAT, *_flatten(self.view), *_flatten(self.proj))
 
 
 @dataclass(slots=True)
@@ -150,9 +147,14 @@ class LightsUniformBuffer:
 
     lights: Sequence[Light]
 
+    # MAX_LIGHTS 32-byte slots plus the packed count (with its padding to
+    # the 16-byte struct boundary) — part of the shader contract, so the
+    # descriptor range derives from it
+    SIZE: ClassVar[int] = MAX_LIGHTS * 32 + 16
+
     def to_bytes(self) -> bytes:
         """
-        Pack into GPU readable bytes: 528 bytes.
+        Pack into GPU readable bytes: SIZE bytes (528 at MAX_LIGHTS = 16).
 
         Each light fills one 32-byte slot (position+intensity, then
         color+cutoff, each pair a vec3/float padded to 16 bytes), unused

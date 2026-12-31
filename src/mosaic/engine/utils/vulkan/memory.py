@@ -155,6 +155,59 @@ def create_buffer(
     return (buffer, buffer_memory)
 
 
+def create_mapped_ubo(
+    data_length: int,
+    device: VulkanDevice,
+) -> tuple[vk.VkBuffer, vk.VkDeviceMemory, c_void_p]:
+    """
+    Create a host-visible, host-coherent uniform buffer and map it.
+
+    The one UBO pattern both render passes follow: a per-swapchain-image
+    buffer the CPU writes through every frame. Returns the buffer, its
+    memory and the mapped pointer. Ownership stays with the caller — it
+    registers the buffer with its GpuObjects bag and pairs the memory
+    with unmap_and_free_memory() as the destroy callback.
+
+    Args:
+        data_length (int): Buffer size in bytes
+        device (VulkanDevice): Vulkan Device
+
+    Returns:
+        tuple[vk.VkBuffer, vk.VkDeviceMemory, c_void_p]: Buffer, its memory,
+            and the mapped pointer (write through it until unmap)
+
+    """
+    (buffer, buffer_memory) = create_buffer(
+        data_length=data_length,
+        device=device,
+        usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+        | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    )
+
+    # map once at creation: the whole buffer stays mapped for the pass's
+    # lifetime and the CPU writes through the returned pointer
+    mapped = c_void_p()
+    check(
+        device.device.vkMapMemory(buffer_memory, 0, data_length, 0, byref(mapped)),
+        "vkMapMemory",
+    )
+
+    return (buffer, buffer_memory, mapped)
+
+
+def unmap_and_free_memory(device: VulkanDevice, memory: vk.VkDeviceMemory) -> None:
+    """
+    Unmap mapped memory, then release it (the order Vulkan requires).
+
+    The GpuObjects destroy callback for memory allocated with vkMapMemory
+    (the mapped UBO buffers): pairing map/unmap with free in one function
+    keeps the ordering rule in a single place.
+    """
+    device.device.vkUnmapMemory(memory)
+    device.device.vkFreeMemory(memory, None)
+
+
 def load_data_to_buffer(
     data: bytes, device: VulkanDevice, buffer_memory: vk.VkDeviceMemory
 ) -> None:

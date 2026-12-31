@@ -15,7 +15,8 @@ Mechanics:
   passes it only where *nothing* drew (the scene cleared depth to 1.0);
 * the view matrix is the camera's with its translation column zeroed: the
   cube rotates with the camera but never translates with it, so the sky
-  stays at "infinity" while the camera flies (see SkyUniformBuffer);
+  stays at "infinity" while the camera flies (the pack is the camera UBO's
+  — CameraUniformBuffer in ubo.py, reused for its identical layout);
 * this pass records a *second* rendering instance into the same attachments
   the scene pass used (RenderTargets, borrowed): color LOAD/STORE, depth
   LOAD/DONT_CARE. Rendering instances have no implicit synchronization
@@ -28,13 +29,14 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import byref, pointer
+from functools import partial
 from typing import TYPE_CHECKING, override
 
 import vulkan_py as vk
 from pyglm import glm
 
 from mosaic.engine.renderer.assets.mesh import cube_mesh
-from mosaic.engine.renderer.vulkan_renderer.ubo import SkyUniformBuffer
+from mosaic.engine.renderer.vulkan_renderer.ubo import CameraUniformBuffer
 from mosaic.engine.renderer.vulkan_renderer.vulkan_mesh import (
     MESH_VERTEX_ATTRIBUTES,
     MESH_VERTEX_BINDINGS,
@@ -45,7 +47,7 @@ from mosaic.engine.utils.path_utils import important_directories
 from mosaic.engine.utils.vulkan.debug import check
 from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
 from mosaic.engine.utils.vulkan.graphics_pipeline import create_graphics_pipeline
-from mosaic.engine.utils.vulkan.memory import create_buffer
+from mosaic.engine.utils.vulkan.memory import create_mapped_ubo, unmap_and_free_memory
 from mosaic.engine.utils.vulkan.shader import load_shader_module
 
 if TYPE_CHECKING:
@@ -235,7 +237,7 @@ class SkyPass(RenderStage):
             self._swapchain.swapchain_extent.width / self._swapchain.swapchain_extent.height,
         )
 
-        packed_sky = SkyUniformBuffer(view=view, proj=proj).to_bytes()
+        packed_sky = CameraUniformBuffer(view=view, proj=proj).to_bytes()
         ctypes.memmove(
             self._sky_ubos_mapped[image_index],
             packed_sky,
@@ -414,34 +416,16 @@ class SkyPass(RenderStage):
         One buffer per swapchain image — the same in-flight reasoning as the
         scene pass's camera buffers: each image gets its own copy (2-3
         frames in flight) and update() writes only the acquired image's.
+        The layout (and thus the size) is the camera UBO's — the pack is
+        byte-identical, only the view's translation column differs.
         """
-        size = len(SkyUniformBuffer(glm.mat4(1.0), glm.mat4(1.0)).to_bytes())
+        size = CameraUniformBuffer.SIZE
 
         self._sky_ubos = []
         self._sky_ubos_mapped = []
 
         for _ in self._swapchain.swapchain_images:
-            (buffer, buffer_memory) = create_buffer(
-                data_length=size,
-                device=self._device,
-                usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                properties=(
-                    vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                    | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                ),
-            )
-
-            mapped = ctypes.c_void_p()
-            check(
-                result=self._device.device.vkMapMemory(
-                    buffer_memory,
-                    0,
-                    size,
-                    0,
-                    ctypes.byref(mapped),
-                ),
-                op="vkMapMemory",
-            )
+            (buffer, buffer_memory, mapped) = create_mapped_ubo(size, self._device)
 
             self._sky_ubos.append(buffer)
             self._sky_ubos_mapped.append(mapped)
@@ -449,7 +433,7 @@ class SkyPass(RenderStage):
             self._gpu_objects.add(
                 buffer, lambda handle: self._device.device.vkDestroyBuffer(handle, None)
             )
-            self._gpu_objects.add(buffer_memory, self._unmap_and_free_memory)
+            self._gpu_objects.add(buffer_memory, partial(unmap_and_free_memory, self._device))
 
     def _create_descriptor_pool(self) -> None:
         # one set per swapchain image: one sky UBO, one cubemap view and one
@@ -526,9 +510,9 @@ class SkyPass(RenderStage):
             imageView=self._cubemap.image_view,
             imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         )
-        # the size of one sky UBO, from a template pack (the same pattern
-        # the scene pass uses for its camera/lights ranges)
-        sky_range = len(SkyUniformBuffer(glm.mat4(1.0), glm.mat4(1.0)).to_bytes())
+        # the size of one sky UBO — the camera UBO layout's SIZE constant
+        # (the pack is byte-identical, see _create_sky_ubos)
+        sky_range = CameraUniformBuffer.SIZE
 
         write_list = []
         for image_index in range(image_count):
@@ -578,8 +562,3 @@ class SkyPass(RenderStage):
             0,
             None,
         )
-
-    def _unmap_and_free_memory(self, memory: vk.VkDeviceMemory) -> None:
-        """Unmap mapped memory, then release it (the order Vulkan requires)."""
-        self._device.device.vkUnmapMemory(memory)
-        self._device.device.vkFreeMemory(memory, None)

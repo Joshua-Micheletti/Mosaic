@@ -4,6 +4,10 @@ Review of the Vulkan rendering engine in `src/mosaic`, dated 2026-12-28.
 The sections before "Completed" are the live backlog; everything already
 implemented is condensed into the history at the bottom.
 
+> 2026-12-29: a full codebase cleanup pass landed — see `REFACTORING.md`
+> for what was applied and the ranked backlog of further refactor
+> candidates. Item 2 below (dead resize plumbing) is detailed there too.
+
 ## What it is
 
 A well-structured learning-grade Vulkan engine: GLFW window → Vulkan
@@ -83,13 +87,13 @@ code is heavily commented. Good foundations.
   a real problem at larger scales.
 - `requires-python >= 3.14` is very bleeding-edge; consider lowering to 3.12+
   unless a 3.14 feature is actually needed.
-- MSAA targets and depth now live inside `ScenePass` (the swapchain keeps
-  only the sample-count choice and the `TRANSFER_DST` usage bit — done
-  2026-12-28, since a pass must match the depth sample count to its color
-  target and the swapchain was the wrong home for attachments).
+- MSAA targets and depth live inside `ScenePass`, with per-pass attachments
+  and the swapchain resolve handled by `PresentTargets`/`render_targets.py`
+  (extracted 2026-12-31 with the sky pass; the swapchain keeps only the
+  sample-count choice and the `TRANSFER_DST` usage bit).
   **Trigger still standing: the deferred-rendering project** (planned —
-  multiple passes are expected). Do the extraction *as part of* that work,
-  shaped by its real requirements, not before:
+  multiple passes are expected). Shape target ownership further *as part of*
+  that work, driven by its real requirements, not before:
   - extract render-target ownership into a dedicated owner once more than
     one pass needs attachments (a dedicated owner is the right shape when
     G-buffer passes and the lighting pass share targets across pass
@@ -112,6 +116,40 @@ polish — all quick-fix bugs and the pass split are done.
 
 Verified with ruff + ty (+ engine launch for runtime changes); most on
 2026-12-28:
+
+- **Per-pass CPU + GPU profiling (2026-12-31):** with
+  `--performance-metrics`, every render pass is timed on both sides. CPU:
+  `measure_call(label, func, ...)` in `utils/telemetry/performance.py`
+  wraps each pass's `update()`/`record()` at the renderer's chokepoints,
+  so current and future passes are covered automatically (the existing
+  `@measure` decorator is untouched). GPU: new `TimestampProfiler`
+  (`utils/vulkan/timestamps.py`) owns a `VK_QUERY_TYPE_TIMESTAMP` query
+  pool; `VulkanRenderer` brackets every pass in the command buffers with
+  `vkCmdWriteTimestamp` (TOP_OF_PIPE/BOTTOM_OF_PIPE) into per-image,
+  per-pass slots (`[image][pass][begin, end]`, reset by
+  `vkCmdResetQueryPool` recorded at the head of each command buffer) and
+  logs ms per pass per image from a non-blocking
+  `vkGetQueryPoolResults` read (tolerates `VK_NOT_READY`; values lag a
+  frame or two — documented in the module). Two spec-level gotchas were
+  fixed along the way: the pool is host-reset once at creation
+  (`vkResetQueryPool`, needs the `hostQueryReset` feature), and the
+  feature now lives in `VkPhysicalDeviceVulkan12Features` in the current
+  headers — the 1.1 struct was trimmed during the 1.4 revision, and
+  vulkan-py's `VkPhysicalDeviceVulkan11Features` predates the trim, so
+  setting `hostQueryReset` on it silently set a Python attribute the
+  driver never saw (ctypes allows arbitrary attributes). The pNext chain
+  in `vulkan_device.py` now runs 1.2 → 1.1 → 1.3 with support checks in
+  the same style as the rest. Verified: ruff + ty clean; launch with
+  `--samples 4 --performance-metrics` logs
+  `GPU img=N: ScenePass=0.09 ms, SkyPass=0.10 ms, PresentTargets=0.14 ms`
+  with **zero** validation ERROR/WARNING lines.
+- **Sky pass + render targets (2026-12-31):** `SkyPass` (cubemap skybox;
+  `assets/cubemap.py` + `vulkan_renderer/vulkan_cubemap.py`),
+  `PresentTargets` (MSAA resolve to swapchain), and shared attachment
+  ownership extracted into `render_targets.py`; the renderer records the
+  pass list generically. Debug instrumentation added while chasing the
+  gradient artifact was removed after the user confirmed the visuals;
+  the gradient change itself was reverted.
 
 - **Scene-ownership rework (2026-12-30):** implemented per
   `scene-ownership.md` (approved plan) — the scene/renderer boundary was
