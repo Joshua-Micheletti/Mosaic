@@ -875,14 +875,6 @@ class ScenePass(RenderStage):
         # subscript), so no concrete annotation exists for these
         texture_ptrs: dict[int, Any] = {}
 
-        # resolve the store's material IDs to albedo texture IDs once per
-        # entity (the descriptor texture writes need texture IDs; the
-        # renderer's uploads are keyed the same way)
-        albedo_ids = [
-            self._registry.material_at(int(material_id)).albedo_id
-            for material_id in self._store.material_ids
-        ]
-
         for image_index in range(image_count):
             # the entity slice table for this image, filled once
             entity_infos = (vk.VkDescriptorBufferInfo * entity_count)()
@@ -920,11 +912,11 @@ class ScenePass(RenderStage):
             writes = (vk.VkWriteDescriptorSet * (entity_count * 4))()
             for entity_index in range(entity_count):
                 # the texture write is static: set once here, only the UBO
-                # contents change per frame. The store's int32 material IDs
-                # resolve to albedo texture IDs that key into the
-                # renderer-owned uploads (no per-entity Python objects on
-                # the hot path)
-                texture_id = albedo_ids[entity_index]
+                # contents change per frame. The material -> albedo ID
+                # resolution was done once in the GPU-assets layer (which
+                # keys its uploads the same way), so this only reads the
+                # ID column — no per-entity Python objects on the hot path
+                texture_id = int(self._gpu_assets.albedo_ids[entity_index])
                 texture_ptr = texture_ptrs.get(texture_id)
                 if texture_ptr is None:
                     gpu_texture = self._gpu_assets.texture_for(texture_id)

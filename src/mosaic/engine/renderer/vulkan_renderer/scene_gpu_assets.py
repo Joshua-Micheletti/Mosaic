@@ -55,6 +55,7 @@ class SceneGpuAssets(Closable):
     # aligned with _draw_order: the record path is a plain list walk of
     # these two lists — no per-draw array indexing or hashing
     _draw_meshes: list[VulkanMesh]
+    _albedo_ids: np.ndarray  # albedo texture ID per entity (store order)
 
     def __init__(
         self,
@@ -105,6 +106,11 @@ class SceneGpuAssets(Closable):
             self._mesh_uploads[int(mesh_ids[entity_index])] for entity_index in order
         ]
 
+        # kept for the pass: resolving a material to its albedo ID is pure
+        # lookup work, so the pass reads this instead of repeating it for
+        # its descriptor writes (see the albedo_ids property)
+        self._albedo_ids = albedo_ids
+
         logger.info(
             "Scene: %d entities, %d unique meshes, %d unique textures",
             store.entity_count,
@@ -121,6 +127,18 @@ class SceneGpuAssets(Closable):
     def draw_meshes(self) -> list[VulkanMesh]:
         """The GPU mesh of each draw, aligned with `draw_order`."""
         return self._draw_meshes
+
+    @property
+    def albedo_ids(self) -> np.ndarray:
+        """
+        Albedo texture ID per entity, in store order.
+
+        The store's column holds material IDs; the GPU uploads and binds
+        textures keyed by albedo ID. This mapping is a one-time resolution
+        (materials are build-time constants) — the pass reads it here
+        instead of resolving the same column again for its descriptors.
+        """
+        return self._albedo_ids
 
     def texture_for(self, texture_id: int) -> VulkanTexture:
         """The GPU texture uploaded for this registry texture ID (descriptor sets)."""

@@ -19,6 +19,10 @@ from mosaic.engine.utils.vulkan.memory import (
     load_data_to_buffer,
     staging_buffer,
 )
+from mosaic.engine.utils.vulkan.transition_image_layout import (
+    ImageLayoutTransition,
+    transition_image_layout,
+)
 
 if TYPE_CHECKING:
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
@@ -451,48 +455,57 @@ def generate_mipmaps(
         mip_levels (int): Amount of mipmaps to generate
 
     """
-    # transition level 0 (the uploaded base level) from TRANSFER_DST — what
-    # the pixel upload left it in — to TRANSFER_SRC so the blit loop can read
-    # it; this same barrier struct is then mutated as scratch for each level
-    barrier = vk.VkImageMemoryBarrier2(
-        srcStageMask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-        dstStageMask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-        srcAccessMask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        dstAccessMask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_READ_BIT,
-        oldLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        newLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        srcQueueFamilyIndex=vk.VK_QUEUE_FAMILY_IGNORED,
-        dstQueueFamilyIndex=vk.VK_QUEUE_FAMILY_IGNORED,
-        image=image,
-        subresourceRange=vk.VkImageSubresourceRange(
-            aspectMask=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
-            baseMipLevel=0,
-            levelCount=1,
-            baseArrayLayer=0,
-            layerCount=1,
-        ),
+    # the transitions each mip step needs, described once and recorded
+    # through the shared helper instead of a mutated hand-rolled barrier
+    # struct. The per-level flow: a level is written as TRANSFER_DST, turns
+    # into the next blit's source (DST -> SRC), then — after that blit — is
+    # sampled, so it goes SRC -> SHADER_READ. The blit destination stays in
+    # TRANSFER_DST until it plays that same role one level deeper in the
+    # chain; only the deepest level is never blitted *from*, so it needs
+    # its own DST -> SHADER_READ transition after the loop.
+    to_transfer_src = ImageLayoutTransition(
+        old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_READ_BIT,
+        src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+    )
+    from_transfer_src = ImageLayoutTransition(
+        # the blit's read of this level is done: hand it to fragment
+        # sampling, where the texture sampler reads it
+        old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_READ_BIT,
+        dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_SHADER_READ_BIT,
+        src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+    )
+    to_shader_read = ImageLayoutTransition(
+        # for the deepest level: a blit wrote it and nothing reads it as a
+        # source, so go straight from the blit's write to sampling
+        old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_SHADER_READ_BIT,
+        src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
     )
 
     mip_width = width
     mip_height = height
 
-    # iterate through all the mip levels
+    # iterate through all the mip levels: each step turns level i-1 into a
+    # blit source, blits the downsampled copy into level i, and releases
+    # level i-1 to the shader
     for i in range(1, mip_levels):
-        barrier.subresourceRange.baseMipLevel = i - 1
-        barrier.oldLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-        barrier.newLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-        barrier.srcStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT
-        barrier.dstStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT
-        barrier.srcAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT
-        barrier.dstAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_READ_BIT
-
-        dependency_info = vk.VkDependencyInfo(
-            imageMemoryBarrierCount=1,
-            pImageMemoryBarriers=pointer(barrier),
+        transition_image_layout(
+            device.device,
+            command_buffer,
+            image,
+            to_transfer_src,
+            base_mip_level=i - 1,
         )
-
-        # generate the barrier to wait
-        device.device.vkCmdPipelineBarrier2(command_buffer, byref(dependency_info))
 
         # blit the image to the mipmap with scaling
         blit = vk.VkImageBlit2(
@@ -533,35 +546,28 @@ def generate_mipmaps(
         # send the blit command to the GPU
         device.device.vkCmdBlitImage2(command_buffer, byref(blit_info))
 
-        barrier.oldLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-        barrier.newLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        barrier.srcStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT
-        barrier.dstStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
-        barrier.srcAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_READ_BIT
-        barrier.dstAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_SHADER_READ_BIT
-
-        dependency_info = vk.VkDependencyInfo(
-            imageMemoryBarrierCount=1,
-            pImageMemoryBarriers=pointer(barrier),
+        # the source level has served its purpose: release it to sampling
+        transition_image_layout(
+            device.device,
+            command_buffer,
+            image,
+            from_transfer_src,
+            base_mip_level=i - 1,
         )
-        device.device.vkCmdPipelineBarrier2(command_buffer, byref(dependency_info))
 
+        # halve the size for the next level (the guards keep the chain
+        # terminating at 1x1 instead of rounding down to zero)
         if mip_width > 1:
             mip_width //= 2
         if mip_height > 1:
             mip_height //= 2
 
-    # final transition to prepare the mips
-    barrier.subresourceRange.baseMipLevel = mip_levels - 1
-    barrier.oldLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-    barrier.newLayout = vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-    barrier.srcStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT
-    barrier.dstStageMask = vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
-    barrier.srcAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT
-    barrier.dstAccessMask = vk.VkAccessFlagBits2.VK_ACCESS_2_SHADER_READ_BIT
-
-    dependency_info = vk.VkDependencyInfo(
-        imageMemoryBarrierCount=1,
-        pImageMemoryBarriers=pointer(barrier),
+    # the deepest level was only ever a blit destination: hand it straight
+    # to the shader
+    transition_image_layout(
+        device.device,
+        command_buffer,
+        image,
+        to_shader_read,
+        base_mip_level=mip_levels - 1,
     )
-    device.device.vkCmdPipelineBarrier2(command_buffer, byref(dependency_info))

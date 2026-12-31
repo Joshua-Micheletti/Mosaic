@@ -24,9 +24,26 @@ def transition_image_layout(
     image: vk.VkImage,
     transition: ImageLayoutTransition,
     image_aspect: vk.VkImageAspectFlagBits = vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
+    base_mip_level: int = 0,
     mip_levels: int = 1,
 ) -> None:
-    """Record an image layout transition into a command buffer."""
+    """
+    Record an image layout transition into a command buffer.
+
+    Args:
+        device (vk.Device): Vulkan device (raw — this helper lives below
+            the backend layer boundary)
+        command_buffer (vk.VkCommandBuffer): Command buffer to record into
+        image (vk.VkImage): Image to transition
+        transition (ImageLayoutTransition): Layouts and synchronization masks
+        image_aspect (vk.VkImageAspectFlagBits): Aspect of the subresources
+        base_mip_level (int): First mip level of the transition — the mip
+            chain generators walk level by level and need this to target
+            one level at a time
+        mip_levels (int): Number of mip levels covered, counting from
+            `base_mip_level`
+
+    """
     image_barrier = vk.VkImageMemoryBarrier2(
         srcStageMask=transition.src_stage_mask,
         srcAccessMask=transition.src_access_mask,
@@ -39,7 +56,7 @@ def transition_image_layout(
         image=image,
         subresourceRange=vk.VkImageSubresourceRange(
             aspectMask=image_aspect,
-            baseMipLevel=0,
+            baseMipLevel=base_mip_level,
             levelCount=mip_levels,
             baseArrayLayer=0,
             layerCount=1,
