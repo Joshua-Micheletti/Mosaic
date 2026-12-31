@@ -190,13 +190,21 @@ class VulkanDevice(Closable):
         features = vk.VkPhysicalDeviceFeatures()  # extended with samplerAnisotropy below
 
         # enable vulkan 1.3 features for synchronization2 and dynamic rendering,
-        # and 1.1 features for shaderDrawParameters
+        # 1.1 features for shaderDrawParameters, and 1.2 features for
+        # hostQueryReset (timestamp profiling resets its query pool from the
+        # host before the first command-buffer execution; see
+        # utils/vulkan/timestamps.py). In the current headers hostQueryReset
+        # lives in the 1.2 features struct, *not* the 1.1 one — the 1.1 struct
+        # was trimmed during the 1.4 spec revision.
         supported_13 = vk.VkPhysicalDeviceVulkan13Features()
         supported_11 = vk.VkPhysicalDeviceVulkan11Features(
             pNext=cast(pointer(supported_13), c_void_p)
         )
+        supported_12 = vk.VkPhysicalDeviceVulkan12Features(
+            pNext=cast(pointer(supported_11), c_void_p), hostQueryReset=vk.VK_TRUE
+        )
         supported_features = vk.VkPhysicalDeviceFeatures2(
-            pNext=cast(pointer(supported_11), c_void_p)
+            pNext=cast(pointer(supported_12), c_void_p)
         )
         instance.vkGetPhysicalDeviceFeatures2(self._physical_device, supported_features)
 
@@ -209,6 +217,9 @@ class VulkanDevice(Closable):
         if not supported_features.features.samplerAnisotropy:
             error = "Selected GPU does not support samplerAnisotropy"
             raise RuntimeError(error)
+        if not supported_12.hostQueryReset:
+            error = "Selected GPU does not support hostQueryReset"
+            raise RuntimeError(error)
 
         features.samplerAnisotropy = vk.VK_TRUE
         enabled_13 = vk.VkPhysicalDeviceVulkan13Features(
@@ -217,9 +228,12 @@ class VulkanDevice(Closable):
         enabled_11 = vk.VkPhysicalDeviceVulkan11Features(
             pNext=cast(pointer(enabled_13), c_void_p), shaderDrawParameters=vk.VK_TRUE
         )
+        enabled_12 = vk.VkPhysicalDeviceVulkan12Features(
+            pNext=cast(pointer(enabled_11), c_void_p), hostQueryReset=vk.VK_TRUE
+        )
 
         create_info = vk.VkDeviceCreateInfo(
-            pNext=cast(pointer(enabled_11), c_void_p),
+            pNext=cast(pointer(enabled_12), c_void_p),
             queueCreateInfoCount=len(queue_infos),
             pQueueCreateInfos=queue_infos_arr,
             enabledExtensionCount=len(device_extensions),

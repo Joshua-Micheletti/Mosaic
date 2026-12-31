@@ -27,9 +27,6 @@ Mechanics:
 from __future__ import annotations
 
 import ctypes
-import logging
-import math
-import struct
 from ctypes import byref, pointer
 from typing import TYPE_CHECKING, override
 
@@ -50,13 +47,6 @@ from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
 from mosaic.engine.utils.vulkan.graphics_pipeline import create_graphics_pipeline
 from mosaic.engine.utils.vulkan.memory import create_buffer
 from mosaic.engine.utils.vulkan.shader import load_shader_module
-from mosaic.engine.utils.vulkan.texture import create_image
-from mosaic.engine.utils.vulkan.transition_image_layout import (
-    ImageLayoutTransition,
-    transition_image_layout,
-)
-
-logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from _ctypes import Array
@@ -88,20 +78,6 @@ class SkyPass(RenderStage):
     _scissor: vk.VkRect2D
     _sky_ubos: list[vk.VkBuffer]
     _sky_ubos_mapped: list[ctypes.c_void_p]
-    # TEMP DEBUG (frozen-view diagnosis): staging mirrors of the UBOs — all
-    # debug state is removed once the bug is found
-    _sky_debug_readback: list[vk.VkBuffer]
-    _sky_debug_readback_mapped: list[ctypes.c_void_p]
-    # TEMP DEBUG (frozen-view diagnosis): per-image staging buffers holding
-    # a small pixel block copied out of the MSAA color target after the sky
-    # draw — update() averages them to see whether the *rendered image*
-    # responds to camera motion at all. Only created when the frame renders
-    # into MSAA targets (the 1x path's swapchain images lack TRANSFER_SRC).
-    _debug_pixel_copy: bool
-    _debug_pixel_images: list[vk.VkImage]
-    _debug_pixels_pristine: list[bool]
-    _debug_pixels: list[vk.VkBuffer]
-    _debug_pixels_mapped: list[ctypes.c_void_p]
     _descriptor_pool: vk.VkDescriptorPool
     _descriptor_set_layout: vk.VkDescriptorSetLayout
     _descriptor_sets: list[vk.VkDescriptorSet]
@@ -121,11 +97,6 @@ class SkyPass(RenderStage):
         self._camera = camera
         self._cubemap = cubemap
 
-        # TEMP DEBUG (frozen-view diagnosis): frame counter + spin angle for
-        # the synthetic view injected in update()
-        self._debug_frame = 0
-        self._debug_time = 0.0
-
         # every GPU handle this pass allocates is registered here, so close()
         # can destroy them all in reverse registration order without a
         # hand-written list
@@ -141,7 +112,6 @@ class SkyPass(RenderStage):
         self._create_sky_ubos()
         self._create_descriptor_pool()
         self._create_descriptor_sets()
-        self._create_debug_pixel_readback()
 
     @override
     def record(self, command_buffer: vk.VkCommandBuffer, image_index: int) -> None:
@@ -168,20 +138,6 @@ class SkyPass(RenderStage):
             | vk.VkAccessFlagBits2.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
         )
         self._device.device.vkCmdPipelineBarrier2(command_buffer, byref(dependency_info))
-
-        # TEMP DEBUG (frozen-view diagnosis): mirror this image's sky UBO
-        # into its host-visible staging buffer; update() reads it back after
-        # a queue idle to see what the GPU side actually holds. Buffer copies
-        # are not allowed inside a render pass, so this sits before
-        # BeginRendering
-        debug_copy_region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=128)
-        self._device.device.vkCmdCopyBuffer(
-            command_buffer,
-            self._sky_ubos[image_index],
-            self._sky_debug_readback[image_index],
-            1,
-            pointer(debug_copy_region),
-        )
 
         rendering_attachment_info = vk.VkRenderingAttachmentInfo(
             imageView=self._targets.color_image_view(image_index),
@@ -266,136 +222,6 @@ class SkyPass(RenderStage):
 
         self._device.device.vkCmdEndRendering(command_buffer)
 
-        # TEMP DEBUG (frozen-view diagnosis): copy a small block of pixels
-        # out of this image's color target so update() can log the average
-        # color of the *rendered* frame — the ground truth for "does the
-        # picture respond to the camera at all". vkCmdCopyImageToBuffer
-        # rejects multisampled sources (VUID-vkCmdCopyImageToBuffer-srcImage-
-        # 07973), so the MSAA target is first *resolved* into a single-sample
-        # debug image, and the block is copied from that. Only meaningful
-        # with MSAA targets (the 1x swapchain images lack TRANSFER_SRC),
-        # hence the flag. Layouts are restored around the sequence: the MSAA
-        # image goes back to COLOR_ATTACHMENT_OPTIMAL because PresentTargets'
-        # resolve expects that, and the debug image ends in UNDEFINED so the
-        # next frame's transition starts from a matching layout.
-        if self._debug_pixel_copy:
-            msaa_image = self._targets.multisampled_color_images[image_index]
-            debug_image = self._debug_pixel_images[image_index]
-            extent = self._swapchain.swapchain_extent
-            pixel_subresource = vk.VkImageSubresourceLayers(
-                aspectMask=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
-                mipLevel=0,
-                baseArrayLayer=0,
-                layerCount=1,
-            )
-            transition_image_layout(
-                device=self._device.device,
-                command_buffer=command_buffer,
-                image=msaa_image,
-                transition=ImageLayoutTransition(
-                    old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                    new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                    dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_READ_BIT,
-                    src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                    dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                ),
-            )
-            if self._debug_pixels_pristine[image_index]:
-                # first frame for this image only: the image starts in
-                # UNDEFINED (its creation layout), and newLayout must never
-                # be UNDEFINED (VUID-VkImageMemoryBarrier2-newLayout-01198),
-                # so the UNDEFINED side always stays in oldLayout
-                transition_image_layout(
-                    device=self._device.device,
-                    command_buffer=command_buffer,
-                    image=debug_image,
-                    transition=ImageLayoutTransition(
-                        old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED,
-                        new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_NONE,
-                        dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                        src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-                        dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                    ),
-                )
-                self._debug_pixels_pristine[image_index] = False
-            resolve = vk.VkImageResolve(
-                srcSubresource=pixel_subresource,
-                srcOffset=vk.VkOffset3D(x=0, y=0, z=0),
-                dstSubresource=pixel_subresource,
-                dstOffset=vk.VkOffset3D(x=0, y=0, z=0),
-                extent=vk.VkExtent3D(width=extent.width, height=extent.height, depth=1),
-            )
-            self._device.device.vkCmdResolveImage(
-                command_buffer,
-                msaa_image,
-                vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                debug_image,
-                vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                1,
-                pointer(resolve),
-            )
-            transition_image_layout(
-                device=self._device.device,
-                command_buffer=command_buffer,
-                image=debug_image,
-                transition=ImageLayoutTransition(
-                    old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                    dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_READ_BIT,
-                    src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                    dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                ),
-            )
-            pixel_copy = vk.VkBufferImageCopy(
-                bufferOffset=0,
-                bufferRowLength=0,
-                bufferImageHeight=0,
-                imageSubresource=pixel_subresource,
-                imageOffset=vk.VkOffset3D(x=8, y=8, z=0),
-                imageExtent=vk.VkExtent3D(width=8, height=8, depth=1),
-            )
-            self._device.device.vkCmdCopyImageToBuffer(
-                command_buffer,
-                debug_image,
-                vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                self._debug_pixels[image_index],
-                1,
-                pointer(pixel_copy),
-            )
-            # leave the debug image in TRANSFER_DST_OPTIMAL — the layout the
-            # next frame's resolve wants as its destination (transitioning
-            # *to* UNDEFINED is illegal, VUID-...newLayout-01198)
-            transition_image_layout(
-                device=self._device.device,
-                command_buffer=command_buffer,
-                image=debug_image,
-                transition=ImageLayoutTransition(
-                    old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_READ_BIT,
-                    dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_NONE,
-                    src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                    dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-                ),
-            )
-            transition_image_layout(
-                device=self._device.device,
-                command_buffer=command_buffer,
-                image=msaa_image,
-                transition=ImageLayoutTransition(
-                    old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                    src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_TRANSFER_READ_BIT,
-                    dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
-                    | vk.VkAccessFlagBits2.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                    src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                    dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                ),
-            )
-
     @override
     def update(self, image_index: int) -> None:
         # rotation-only view: the camera's matrix with the translation
@@ -415,49 +241,6 @@ class SkyPass(RenderStage):
             packed_sky,
             len(packed_sky),
         )
-
-        # TEMP DEBUG: (1) did the memmove land in the mapped memory at all?
-        cpu_readback = ctypes.string_at(self._sky_ubos_mapped[image_index], len(packed_sky))
-        cpu_write_ok = cpu_readback == packed_sky
-        # TEMP DEBUG: (2) what does the GPU side hold? The staging copy for
-        # this image was recorded in an earlier frame's command buffer; the
-        # queue idle guarantees it has executed before the mirror is read.
-        # The mirror lags the current pack by the in-flight frames, so the
-        # signal is whether gpu_angle *advances* between log lines (fresh)
-        # or stays put (stale). The camera's yaw/pitch ride along so the
-        # logs also show whether the camera itself is turning.
-        self._debug_frame += 1
-        if self._debug_frame % 30 == 0:
-            self._device.device.vkQueueWaitIdle(self._device.graphics_queue)
-            gpu_bytes = ctypes.string_at(
-                self._sky_debug_readback_mapped[image_index], len(packed_sky)
-            )
-            gpu_col0 = struct.unpack("<4f", gpu_bytes[0:16])
-            packed_col0 = struct.unpack("<4f", packed_sky[0:16])
-            # TEMP DEBUG: average color of the 8x8 pixel block copied out of
-            # the rendered image (all samples averaged together — the mean is
-            # layout-invariant). If this moves while yaw/pitch move, the
-            # rendered picture responds to the camera; if it is frozen while
-            # the UBO is fresh, the draw ignores the UBO.
-            pixel_avg = "n/a"
-            if self._debug_pixel_copy:
-                pixel_bytes = ctypes.string_at(self._debug_pixels_mapped[image_index])
-                avg_r = sum(pixel_bytes[0::4]) / max(1, len(pixel_bytes[0::4]))
-                avg_g = sum(pixel_bytes[1::4]) / max(1, len(pixel_bytes[1::4]))
-                avg_b = sum(pixel_bytes[2::4]) / max(1, len(pixel_bytes[2::4]))
-                pixel_avg = f"({avg_r:.1f}, {avg_g:.1f}, {avg_b:.1f})"
-            logger.info(
-                "[SKYDBG] img=%d frame=%d yaw=%.2f pitch=%.2f cpu_write_ok=%s "
-                "gpu_angle=%.3f packed_angle=%.3f pixels=%s",
-                image_index,
-                self._debug_frame,
-                self._camera.yaw,
-                self._camera.pitch,
-                cpu_write_ok,
-                math.atan2(gpu_col0[1], gpu_col0[0]),
-                math.atan2(packed_col0[1], packed_col0[0]),
-                pixel_avg,
-            )
 
     @override
     def resize(self, width: int = 0, height: int = 0) -> None:
@@ -636,20 +419,12 @@ class SkyPass(RenderStage):
 
         self._sky_ubos = []
         self._sky_ubos_mapped = []
-        # TEMP DEBUG (frozen-view diagnosis): per-image staging buffers that
-        # mirror the sky UBO via vkCmdCopyBuffer; update() reads them back to
-        # see what the GPU side actually holds
-        self._sky_debug_readback = []
-        self._sky_debug_readback_mapped = []
 
         for _ in self._swapchain.swapchain_images:
             (buffer, buffer_memory) = create_buffer(
                 data_length=size,
                 device=self._device,
-                usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
-                # TEMP DEBUG: TRANSFER_SRC lets record() copy the UBO into
-                # the staging buffer below (diagnosis only)
-                | vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                 properties=(
                     vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
                     | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
@@ -671,108 +446,6 @@ class SkyPass(RenderStage):
             self._sky_ubos.append(buffer)
             self._sky_ubos_mapped.append(mapped)
 
-            self._gpu_objects.add(
-                buffer, lambda handle: self._device.device.vkDestroyBuffer(handle, None)
-            )
-            self._gpu_objects.add(buffer_memory, self._unmap_and_free_memory)
-
-            # TEMP DEBUG: host-visible staging mirror of this image's UBO
-            (debug_buffer, debug_memory) = create_buffer(
-                data_length=size,
-                device=self._device,
-                usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                properties=(
-                    vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                    | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                ),
-            )
-            debug_mapped = ctypes.c_void_p()
-            check(
-                result=self._device.device.vkMapMemory(
-                    debug_memory,
-                    0,
-                    size,
-                    0,
-                    ctypes.byref(debug_mapped),
-                ),
-                op="vkMapMemory",
-            )
-            self._sky_debug_readback.append(debug_buffer)
-            self._sky_debug_readback_mapped.append(debug_mapped)
-            self._gpu_objects.add(
-                debug_buffer, lambda handle: self._device.device.vkDestroyBuffer(handle, None)
-            )
-            self._gpu_objects.add(debug_memory, self._unmap_and_free_memory)
-
-    def _create_debug_pixel_readback(self) -> None:
-        """
-        TEMP DEBUG (frozen-view diagnosis): per-image staging buffers.
-
-        They receive an 8x8 pixel block copied out of a single-sample debug
-        image that the MSAA color target is resolved into after the sky draw
-        (see record()) — vkCmdCopyImageToBuffer rejects multisampled sources,
-        so the resolve is the only valid way to read the picture back. Only
-        meaningful when the frame renders into MSAA targets: at 1x the color
-        attachment is the swapchain image itself, which lacks TRANSFER_SRC.
-        """
-        self._debug_pixel_copy = self._targets.multisampled
-        self._debug_pixel_images = []
-        # per image: True until its first debug sequence has run (the image
-        # then stays in TRANSFER_DST_OPTIMAL, ready for the next resolve)
-        self._debug_pixels_pristine = [True] * len(self._swapchain.swapchain_images)
-        self._debug_pixels = []
-        self._debug_pixels_mapped = []
-        if not self._debug_pixel_copy:
-            logger.warning(
-                "[SKYDBG] pixel readback disabled: frame renders at 1x "
-                "(launch with --samples 4 to enable it)"
-            )
-            return
-
-        # one 8x8 RGBA block per swapchain image (the copy source is the
-        # single-sample resolve target, so no per-sample expansion)
-        size = 8 * 8 * 4
-        extent = self._swapchain.swapchain_extent
-
-        for _ in self._swapchain.swapchain_images:
-            # a bare image is enough — resolve/copy work on the image itself,
-            # no view needed
-            (debug_image, debug_memory) = create_image(
-                self._device,
-                extent.width,
-                extent.height,
-                vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
-                vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSFER_DST_BIT
-                | vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                self._swapchain.swapchain_format,
-            )
-            (buffer, buffer_memory) = create_buffer(
-                data_length=size,
-                device=self._device,
-                usage=vk.VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                properties=(
-                    vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                    | vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                ),
-            )
-            mapped = ctypes.c_void_p()
-            check(
-                result=self._device.device.vkMapMemory(
-                    buffer_memory,
-                    0,
-                    size,
-                    0,
-                    ctypes.byref(mapped),
-                ),
-                op="vkMapMemory",
-            )
-            self._debug_pixel_images.append(debug_image)
-            self._debug_pixels.append(buffer)
-            self._debug_pixels_mapped.append(mapped)
-            # the bag unwinds image -> memory in the safe order; the buffer
-            # keeps the file's existing map/unmap-aware registration
-            self._gpu_objects.add_image(debug_image, debug_memory)
             self._gpu_objects.add(
                 buffer, lambda handle: self._device.device.vkDestroyBuffer(handle, None)
             )

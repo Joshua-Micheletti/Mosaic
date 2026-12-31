@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, override
 
 import vulkan_py as vk
@@ -14,7 +15,10 @@ from mosaic.engine.renderer.vulkan_renderer.scene_gpu_assets import SceneGpuAsse
 from mosaic.engine.renderer.vulkan_renderer.scene_pass import ScenePass
 from mosaic.engine.renderer.vulkan_renderer.sky_pass import SkyPass
 from mosaic.engine.renderer.vulkan_renderer.vulkan_command_pool import VulkanCommandPool
+from mosaic.engine.utils.config import get_config
+from mosaic.engine.utils.telemetry.performance import measure_call
 from mosaic.engine.utils.vulkan.debug import check
+from mosaic.engine.utils.vulkan.timestamps import TimestampProfiler
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -26,6 +30,8 @@ if TYPE_CHECKING:
     from mosaic.engine.platform.backend.vulkan.vulkan_backend import VulkanBackend
     from mosaic.engine.renderer.vulkan_renderer.vulkan_cubemap import VulkanCubemap
     from mosaic.engine.renderer.vulkan_renderer.vulkan_render_stage import RenderStage
+
+logger = logging.getLogger(__name__)
 
 
 class VulkanRenderer(RenderDriver):
@@ -77,6 +83,11 @@ class VulkanRenderer(RenderDriver):
         # they are extent-sized, so resize() rebuilds them with the passes
         self._targets = RenderTargets(backend.device, backend.swapchain)
         self._passes = self._build_passes()
+        # per-pass GPU timing (see TimestampProfiler): one timestamp pair per
+        # pass per swapchain image, bracketing each stage inside the command
+        # buffers recorded below
+        self._profiler: TimestampProfiler | None = None
+        self._create_profiler()
         self._record_command_buffers()
 
     def _build_passes(self) -> list[RenderStage]:
@@ -121,9 +132,26 @@ class VulkanRenderer(RenderDriver):
         )
         return passes
 
+    def _create_profiler(self) -> None:
+        """
+        Create the GPU timestamp profiler for the current pass set.
+
+        One query pair per pass per swapchain image. Only created when
+        ``--performance-metrics`` is on: the query pool allocation and the
+        per-frame readback are pure profiler overhead otherwise.
+        """
+        if get_config().performance_metrics:
+            self._profiler = TimestampProfiler(
+                self._backend.device,
+                2 * len(self._passes) * len(self._backend.swapchain.swapchain_images),
+            )
+
     @override
     def run(self) -> None:
         """Render and present one frame."""
+        # report the last completed frames' per-pass GPU times before this
+        # frame's work is submitted (non-blocking readback — never stalls)
+        self._log_gpu_pass_times()
         result = self._backend.draw_frame(
             self._command_pool.command_buffers, self._update_render_stages
         )
@@ -142,6 +170,12 @@ class VulkanRenderer(RenderDriver):
         # (Engine) releases them.
         for render_stage in reversed(self._passes):
             render_stage.close()
+        # the profiler was created after the passes, so it goes first here;
+        # its query slots are only referenced by the command buffers (which
+        # die with the pool below), and wait_idle() above guarantees nothing
+        # is still executing against them
+        if self._profiler is not None:
+            self._profiler.close()
         self._targets.close()
         self._gpu_assets.close()
         self._command_pool.close()
@@ -161,6 +195,11 @@ class VulkanRenderer(RenderDriver):
         """
         self._backend.wait_for_framebuffer()
         self._backend.wait_idle()
+        # the query pool goes with the old command buffers: wait_idle() above
+        # drained every frame, so nothing references its slots anymore
+        if self._profiler is not None:
+            self._profiler.close()
+            self._profiler = None
         self._command_pool.close()
 
         for render_stage in reversed(self._passes):
@@ -178,10 +217,15 @@ class VulkanRenderer(RenderDriver):
         # re-upload; the targets are rebuilt for the new extent
         self._targets = RenderTargets(self._backend.device, self._backend.swapchain)
         self._passes = self._build_passes()
+        # the new pass set may have a different shape (e.g. the sky pass
+        # appearing/disappearing), so the profiler is rebuilt against it
+        self._create_profiler()
 
         self._record_command_buffers()
 
     def _record_command_buffers(self) -> None:
+        # query layout: [image][pass][begin, end] — one contiguous pool
+        stride = 2 * len(self._passes)
         for image_index, command_buffer in enumerate(self._command_pool.command_buffers):
             check(
                 self._backend.device.device.vkBeginCommandBuffer(
@@ -190,8 +234,32 @@ class VulkanRenderer(RenderDriver):
                 "vkBeginCommandBuffer",
             )
 
-            for render_stage in self._passes:
-                render_stage.record(command_buffer, image_index)
+            # every execution must find its query slots reset (Vulkan requires
+            # it between uses); resetting at the head of the command buffer
+            # makes each run reset exactly its own image's slots
+            if self._profiler is not None:
+                self._profiler.reset(command_buffer, image_index * stride, stride)
+
+            for pass_index, render_stage in enumerate(self._passes):
+                # each image's command buffer writes only its own slots, and
+                # an image is never in flight with itself, so the timestamps
+                # need no extra synchronization (see TimestampProfiler)
+                base = image_index * stride + 2 * pass_index
+                if self._profiler is not None:
+                    self._profiler.begin(command_buffer, base)
+
+                # record() runs once per image at construction/resize — this
+                # measures the CPU cost of recording the pass, not its GPU
+                # execution (the timestamp bracket above does that)
+                measure_call(
+                    f"{type(render_stage).__name__}.record",
+                    render_stage.record,
+                    command_buffer,
+                    image_index,
+                )
+
+                if self._profiler is not None:
+                    self._profiler.end(command_buffer, base + 1)
 
             check(
                 self._backend.device.device.vkEndCommandBuffer(command_buffer),
@@ -200,4 +268,47 @@ class VulkanRenderer(RenderDriver):
 
     def _update_render_stages(self, image_index: int) -> None:
         for render_pass in self._passes:
-            render_pass.update(image_index)
+            # update() is a pass's only per-frame CPU cost — timing it per
+            # image keeps the profiling at the chokepoint every pass shares,
+            # so new passes are measured without touching them
+            measure_call(
+                f"{type(render_pass).__name__}.update",
+                render_pass.update,
+                image_index,
+            )
+
+    def _log_gpu_pass_times(self) -> None:
+        """
+        Log each pass's last completed GPU execution time (INFO level).
+
+        The read is non-blocking and availability-filtered (see
+        TimestampProfiler): slots whose newest write is still in flight
+        report None and are skipped, so every number shown comes from a
+        finished execution — one or two frames old, the price of measuring
+        the GPU without ever stalling it to do so.
+        """
+        profiler = self._profiler
+        if profiler is None:
+            return
+
+        pass_count = len(self._passes)
+        stride = 2 * pass_count  # [begin, end] pair per pass
+        image_count = len(self._backend.swapchain.swapchain_images)
+        ticks = profiler.read_ticks(0, stride * image_count)
+
+        for image_index in range(image_count):
+            parts: list[str] = []
+            available = False
+            for pass_index, render_stage in enumerate(self._passes):
+                base = image_index * stride + 2 * pass_index
+                start, stop = ticks[base], ticks[base + 1]
+                name = type(render_stage).__name__
+                if start is None or stop is None:
+                    parts.append(f"{name}=n/a")
+                else:
+                    available = True
+                    parts.append(f"{name}={profiler.to_ms(stop - start):.3f} ms")
+            # images whose newest frame has not finished yet read all n/a —
+            # only report the ones with at least one completed result
+            if available:
+                logger.info("GPU img=%d: %s", image_index, ", ".join(parts))

@@ -9,13 +9,14 @@ from pyglm import glm
 from mosaic.engine.core.camera.camera import Camera
 from mosaic.engine.core.entity.entity_store import EntityStore
 from mosaic.engine.core.entity.registry import AssetRegistry
-from mosaic.engine.core.scene.test_scene import TestScene
+from mosaic.engine.core.scene.demo_scene import DemoScene
 from mosaic.engine.platform.input.input import Key
 from mosaic.engine.platform.platform import Platform
 from mosaic.engine.renderer.renderer import Renderer
 from mosaic.engine.renderer.vulkan_renderer.vulkan_renderer import VulkanRenderer
 from mosaic.engine.utils.lifecycle.closable import Closable
 from mosaic.engine.utils.lifecycle.runnable import Runnable
+from mosaic.engine.utils.telemetry.performance import measure_block, measure_call
 
 if TYPE_CHECKING:
     # annotation-only: the engine talks to whatever Scene subclass it builds
@@ -38,11 +39,14 @@ class Engine(Closable, Runnable):
         # All scene-side logic lives behind the Scene ABC
         # (core/scene/scene.py): a scene describes the starting situation
         # and writes new state each frame; the engine only hands it the
-        # elapsed time. Swap the concrete scene here (TestScene while the
-        # authoring API is being exercised, DemoScene for the grid).
+        # elapsed time.
         self._assets = AssetRegistry()
         self._store = EntityStore(self._assets)
-        self._scene: Scene = TestScene(self._store, self._assets)
+        # the scene: the grid — thousands of entities, each with its own
+        # motion parameters, all written every frame by the scene and
+        # diffed by the store (see demo_scene.py). Swap the concrete scene
+        # here when testing (TestScene exercises the authoring API).
+        self._scene: Scene = DemoScene(self._store, self._assets)
         # the composition layer owns the camera too: it is backend-agnostic
         # state (orientation + view/projection matrices), borrowed by the
         # renderer and read by the scene pass each frame. The initial
@@ -80,52 +84,56 @@ class Engine(Closable, Runnable):
         # wall-clock changes (NTP, suspend/resume)
         last_time = time.monotonic()
         while not self._platform.window.should_close:
-            self._platform.poll_events()
+            # the whole iteration is the frame's CPU cost — input, camera,
+            # simulation, store sync, render submit. Measured as one block
+            # so it can be compared against the GPU's per-pass times
+            with measure_block("Frame"):
+                self._platform.poll_events()
 
-            # drain this frame's input events; consumers (the camera)
-            # query state/edges after this point
-            self._platform.input.update()
+                # drain this frame's input events; consumers (the camera)
+                # query state/edges after this point
+                self._platform.input.update()
 
-            keyboard = self._platform.input.keyboard
+                keyboard = self._platform.input.keyboard
 
-            # ESC quits: breaking here hands control back to Application,
-            # whose finally block closes the engine down
-            if keyboard.was_pressed(Key.ESCAPE):
-                logger.info("escape pressed: closing")
-                break
+                # ESC quits: breaking here hands control back to
+                # Application, whose finally block closes the engine down
+                if keyboard.was_pressed(Key.ESCAPE):
+                    logger.info("escape pressed: closing")
+                    break
 
-            # ALT toggles the cursor grab: released for the OS cursor
-            # (menus, window management), grabbed again to resume
-            # mouse-look. Edge-triggered, so holding ALT doesn't re-toggle
-            # every frame
-            if keyboard.was_pressed(Key.ALT):
-                self._cursor_grabbed = not self._cursor_grabbed
-                self._platform.window.set_cursor_grabbed(self._cursor_grabbed)
-                logger.info("cursor grabbed: %s", self._cursor_grabbed)
+                # ALT toggles the cursor grab: released for the OS cursor
+                # (menus, window management), grabbed again to resume
+                # mouse-look. Edge-triggered, so holding ALT doesn't re-toggle
+                # every frame
+                if keyboard.was_pressed(Key.ALT):
+                    self._cursor_grabbed = not self._cursor_grabbed
+                    self._platform.window.set_cursor_grabbed(self._cursor_grabbed)
+                    logger.info("cursor grabbed: %s", self._cursor_grabbed)
 
-            # advance the camera with real elapsed time so movement is
-            # frame-rate independent (mouse deltas need no scaling — they
-            # are already integrated displacements, see camera.py).
-            # Mouse-look only applies while the cursor is grabbed: a free
-            # cursor must not steer the view
-            now = time.monotonic()
-            dt = now - last_time
-            last_time = now
-            self._camera.update(self._platform.input, dt, mouse_look=self._cursor_grabbed)
+                # advance the camera with real elapsed time so movement is
+                # frame-rate independent (mouse deltas need no scaling — they
+                # are already integrated displacements, see camera.py).
+                # Mouse-look only applies while the cursor is grabbed: a free
+                # cursor must not steer the view
+                now = time.monotonic()
+                dt = now - last_time
+                last_time = now
+                self._camera.update(self._platform.input, dt, mouse_look=self._cursor_grabbed)
 
-            # advance the scene's simulation — it only writes the new
-            # transform state — then let the entity store diff that state
-            # against what the GPU last saw and publish only what changed
-            self._scene.update(dt)
-            self._store.sync()
+                # advance the scene's simulation — it only writes the new
+                # transform state — then let the entity store diff that state
+                # against what the GPU last saw and publish only what changed
+                measure_call("Scene.update", self._scene.update, dt)
+                measure_call("EntityStore.sync", self._store.sync)
 
-            # self._log_input_edges()
+                # self._log_input_edges()
 
-            size = self._platform.window.handle_resize()
-            if size is not None:
-                self._renderer.resize(width=size[0], height=size[1])
+                size = self._platform.window.handle_resize()
+                if size is not None:
+                    self._renderer.resize(width=size[0], height=size[1])
 
-            self._renderer.run()
+                self._renderer.run()
 
     @override
     def close(self) -> None:

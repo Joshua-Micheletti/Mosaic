@@ -35,11 +35,15 @@ import math
 from typing import TYPE_CHECKING, override
 
 import numpy as np
+from pyglm import glm
 
+from mosaic.engine.core.light import Light
 from mosaic.engine.core.scene.scene import Scene
+from mosaic.engine.renderer.assets.mesh import cube_mesh
 from mosaic.engine.utils.path_utils import important_directories
 
 if TYPE_CHECKING:
+    from mosaic.engine.core.entity.entity_handle import EntityHandle
     from mosaic.engine.core.entity.entity_store import EntityStore
     from mosaic.engine.core.entity.registry import AssetRegistry
 
@@ -69,6 +73,22 @@ SCENE_BOB_AMPLITUDE = 0.5  # world units of Z oscillation
 SCENE_BOB_SPEED = math.tau / 2.0  # radians/second of the bob
 SCENE_PULSE_AMPLITUDE = 0.2  # scale pulse depth (fraction of the base)
 SCENE_PULSE_SPEED = math.tau / 3.0  # radians/second of the pulse
+
+# the scene's lighting — the grid spans hundreds of units, so the shader's
+# 0.03 ambient alone leaves everything pitch black (TestScene's single
+# room-scale light can't reach this far). Instead: a ring of high, wide-
+# cutoff point lights above the grid's centre, slowly orbiting, plus the
+# placeholder sky so the background isn't void. The lights are scene data
+# (Scene.add_light); update() moves them — the renderer repacks them every
+# frame, no other plumbing.
+SCENE_LIGHT_RING_COUNT = 8  # the shader's loop covers up to 16 (MAX_LIGHTS)
+SCENE_LIGHT_RING_RADIUS = 60.0  # world units from the grid centre
+SCENE_LIGHT_HEIGHT = 30.0  # world units up — lights the rooms from above
+SCENE_LIGHT_CUTOFF = 200.0  # falloff radius: covers the ring's inner half
+SCENE_LIGHT_INTENSITY = 4000.0  # inverse-square falloff needs a big multiplier
+SCENE_LIGHT_ORBIT_DEGREES_PER_SECOND = 4.0  # the ring drifts slowly
+SCENE_LIGHT_MARKER_SCALE = 0.5  # world units — half a room, visible at the
+# ring's distance from the camera as a bright point of light
 
 
 def _grid_positions() -> np.ndarray:
@@ -123,10 +143,19 @@ class DemoScene(Scene):
     _pulse_frequency: np.ndarray  # (N,)
     _pulse_phase: np.ndarray  # (N,)
     _time: float
+    _light_markers: list[EntityHandle]
 
     def __init__(self, store: EntityStore, assets: AssetRegistry) -> None:
-        # the Scene base keeps self._store / self._assets for us
-        super().__init__(store, assets)
+        # the Scene base keeps self._store / self._assets for us; the sky
+        # cubemap is declared by name (the same six gradient faces
+        # TestScene uses — the renderer resolves the name through the
+        # registry and SkyPass draws it behind the world)
+        super().__init__(store, assets, sky_cubemap_name="sky")
+        sky_dir = important_directories["textures"] / "skybox"
+        assets.register_cubemap(
+            "sky",
+            [sky_dir / f"{face}.png" for face in ("px", "nx", "py", "ny", "pz", "nz")],
+        )
 
         # the starting situation, in declaration order: name the files
         # under readable IDs (the registry — engine-owned — loads them),
@@ -136,6 +165,59 @@ class DemoScene(Scene):
         assets.register_texture("viking", important_directories["textures"] / "viking_room.png")
         assets.register_material("viking_room", "viking")
         store.place("room", "viking_room", _grid_positions())
+        grid_count = store.entity_count
+
+        # the light ring: evenly spaced around the circle, each at its own
+        # base angle so update() can orbit them all at one shared rate.
+        # Warm-white like TestScene's light — the room textures read best
+        # under it, and the variety comes from the entities, not the light.
+        self._light_base_angles = [
+            math.tau * i / SCENE_LIGHT_RING_COUNT for i in range(SCENE_LIGHT_RING_COUNT)
+        ]
+        for angle in self._light_base_angles:
+            self.add_light(
+                Light(
+                    position=glm.vec3(
+                        SCENE_LIGHT_RING_RADIUS * math.cos(angle),
+                        SCENE_LIGHT_RING_RADIUS * math.sin(angle),
+                        SCENE_LIGHT_HEIGHT,
+                    ),
+                    color=glm.vec3(1.0, 0.95, 0.85),
+                    intensity=SCENE_LIGHT_INTENSITY,
+                    cutoff=SCENE_LIGHT_CUTOFF,
+                )
+            )
+
+        # light markers: a small emissive cube sitting exactly at each
+        # light's position, so the sources are visible as they orbit
+        # (TestScene's pattern — the material zeroes its base color, so
+        # the cube ignores lighting and shows pure emissive, reading as
+        # the light itself rather than an object lit by it). ONE cube mesh
+        # shared by every marker: mesh data uploads per registered mesh,
+        # and all markers are the same cube — only the material differs
+        # (emissive must match that light's color). Placed before the
+        # motion parameters below so the arrays cover these rows too —
+        # but excluded from the animation mask, so only the per-frame
+        # translation writes move them (bob or spin would offset a marker
+        # from the light it represents).
+        assets.register_mesh("light_cube", cube_mesh())
+        self._light_markers = []
+        for i, light in enumerate(self.lights):
+            marker_name = f"light_marker_{i}"
+            assets.register_material(
+                marker_name,
+                "viking",  # albedo is required for now; the tint zeroes it out
+                base_color=glm.vec3(0.0, 0.0, 0.0),
+                emissive=light.color,
+            )
+            store.place(
+                "light_cube",
+                marker_name,
+                np.array([light.position], dtype=np.float32),
+                scale=glm.vec3(SCENE_LIGHT_MARKER_SCALE),
+                name=marker_name,
+            )
+            self._light_markers.append(store.by_name(marker_name))
 
         # motion parameters: one deterministic per-entity variation in
         # [0, 1) — the classic sin-dot hash of the index — drives every
@@ -146,7 +228,7 @@ class DemoScene(Scene):
         index = np.arange(count, dtype=np.float32)
         variation = np.abs(np.sin(index * 12.9898 + 78.233) * 43758.5453) % 1.0
         animated = np.zeros(count, dtype=bool)
-        animated[::SCENE_MOTION_STRIDE] = True
+        animated[:grid_count:SCENE_MOTION_STRIDE] = True
 
         self._spin_rate = np.where(animated, SCENE_SPIN_SPEED * (0.5 + variation), 0.0)
         self._bob_amplitude = np.where(animated, SCENE_BOB_AMPLITUDE * (0.5 + variation), 0.0)
@@ -180,6 +262,23 @@ class DemoScene(Scene):
         if dt == 0.0:
             return
         self._time += dt
+
+        # the light ring orbits the grid centre at its base angles + one
+        # shared drift; the height never changes (a flat circle, same rule
+        # as TestScene's light)
+        orbit = math.radians(self._time * SCENE_LIGHT_ORBIT_DEGREES_PER_SECOND)
+        for light, base_angle in zip(self.lights, self._light_base_angles, strict=True):
+            angle = base_angle + orbit
+            light.position = glm.vec3(
+                SCENE_LIGHT_RING_RADIUS * math.cos(angle),
+                SCENE_LIGHT_RING_RADIUS * math.sin(angle),
+                SCENE_LIGHT_HEIGHT,
+            )
+
+        # markers follow their lights — the ring moves every frame, and a
+        # marker left behind would drift away from what it represents
+        for marker, light in zip(self._light_markers, self.lights, strict=True):
+            marker.translation = light.position
 
         # rotation: incremental Z rotation at each entity's rate. A zero
         # rate gives delta 0 → cos 1, sin 0 → the static rows come back
