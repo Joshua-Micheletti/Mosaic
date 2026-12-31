@@ -43,12 +43,14 @@ from mosaic.engine.renderer.vulkan_renderer.vulkan_mesh import (
     VulkanMesh,
 )
 from mosaic.engine.renderer.vulkan_renderer.vulkan_render_stage import RenderStage
-from mosaic.engine.utils.path_utils import important_directories
 from mosaic.engine.utils.vulkan.debug import check
+from mosaic.engine.utils.vulkan.descriptors import allocate_descriptor_sets, create_descriptor_pool
 from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
-from mosaic.engine.utils.vulkan.graphics_pipeline import create_graphics_pipeline
+from mosaic.engine.utils.vulkan.graphics_pipeline import (
+    load_pipeline,
+    make_viewport_scissor,
+)
 from mosaic.engine.utils.vulkan.memory import create_mapped_ubo, unmap_and_free_memory
-from mosaic.engine.utils.vulkan.shader import load_shader_module
 
 if TYPE_CHECKING:
     from _ctypes import Array
@@ -271,18 +273,10 @@ class SkyPass(RenderStage):
         GL-style convention). Called at construction and on retarget().
         """
         extent = self._swapchain.swapchain_extent
-        self._viewport = vk.VkViewport(
-            x=0.0,
-            y=float(extent.height),
-            width=float(extent.width),
-            height=-float(extent.height),
-            minDepth=0.0,
-            maxDepth=1.0,
-        )
-        self._scissor = vk.VkRect2D(
-            offset=vk.VkOffset2D(x=0, y=0),
-            extent=extent,
-        )
+        # same shared construction as the scene pass's (see
+        # make_viewport_scissor): viewport height flipped for the GL-style
+        # convention, scissor at the full extent
+        self._viewport, self._scissor = make_viewport_scissor(extent)
 
     @override
     def close(self) -> None:
@@ -348,28 +342,11 @@ class SkyPass(RenderStage):
         )
 
     def _create_graphics_pipeline(self) -> None:
-        # load the shaders (paths are package-relative, so the engine can be
-        # launched from any working directory)
-        shader_dir = important_directories["shaders"]
-        vert_module = load_shader_module(self._device.device, shader_dir / "sky.vert.spv")
-        frag_module = load_shader_module(self._device.device, shader_dir / "sky.frag.spv")
-
-        stages = (
-            vk.VkPipelineShaderStageCreateInfo(
-                stage=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_VERTEX_BIT,
-                module=vert_module,
-                pName=b"main",
-            ),
-            vk.VkPipelineShaderStageCreateInfo(
-                stage=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_FRAGMENT_BIT,
-                module=frag_module,
-                pName=b"main",
-            ),
-        )
-
-        (self._pipeline_layout, self._pipeline) = create_graphics_pipeline(
+        (self._pipeline_layout, self._pipeline) = load_pipeline(
             self._device,
-            stages=stages,
+            self._gpu_objects,
+            vertex_shader="sky.vert.spv",
+            fragment_shader="sky.frag.spv",
             # the full vertex binding (stride 32: position, normal, uv — the
             # cube_mesh layout), but only the position *attribute*: sky.vert
             # consumes location 0 alone, and declaring the unused ones would
@@ -377,8 +354,8 @@ class SkyPass(RenderStage):
             # warning
             bindings=MESH_VERTEX_BINDINGS,
             attributes=(MESH_VERTEX_ATTRIBUTES[0],),
-            descriptor_set_layouts=(self._descriptor_set_layout,),
-            color_formats=(self._swapchain.swapchain_format,),
+            descriptor_set_layout=self._descriptor_set_layout,
+            color_format=self._swapchain.swapchain_format,
             depth_format=self._targets.depth_format,
             # the sky is drawn *after* the scene: the depth test keeps it
             # out of every pixel the world already filled, and the sky never
@@ -399,21 +376,6 @@ class SkyPass(RenderStage):
             # same count)
             multisample=self._targets.sample_count,
         )
-
-        # register the layout before the pipeline so the bag destroys the
-        # pipeline first (the layout must outlive the pipeline that uses it)
-        self._gpu_objects.add(
-            self._pipeline_layout,
-            lambda handle: self._device.device.vkDestroyPipelineLayout(handle, None),
-        )
-        self._gpu_objects.add(
-            self._pipeline,
-            lambda handle: self._device.device.vkDestroyPipeline(handle, None),
-        )
-
-        # the shader modules are only needed while the pipeline is created
-        self._device.device.vkDestroyShaderModule(vert_module, None)
-        self._device.device.vkDestroyShaderModule(frag_module, None)
 
         # viewport/scissor: same refresh as retarget() uses (the initial
         # values come from the current swapchain extent)
@@ -450,67 +412,26 @@ class SkyPass(RenderStage):
         # sampler per set
         set_count = len(self._swapchain.swapchain_images)
 
-        uniform_buffer_pool_size = vk.VkDescriptorPoolSize(
-            type=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            descriptorCount=set_count,
-        )
-        sampled_image_pool_size = vk.VkDescriptorPoolSize(
-            type=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-            descriptorCount=set_count,
-        )
-        sampler_pool_size = vk.VkDescriptorPoolSize(
-            type=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_SAMPLER,
-            descriptorCount=set_count,
-        )
-
-        pool_size = (vk.VkDescriptorPoolSize * 3)(
-            uniform_buffer_pool_size,
-            sampled_image_pool_size,
-            sampler_pool_size,
-        )
-
-        pool_info = vk.VkDescriptorPoolCreateInfo(
-            # allows freeing individual descriptor sets later if a pass ever
-            # needs to release them before the pool itself goes away
-            flags=vk.VkDescriptorPoolCreateFlagBits.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-            maxSets=set_count,
-            poolSizeCount=len(pool_size),
-            pPoolSizes=pool_size,
-        )
-
-        self._descriptor_pool = vk.VkDescriptorPool()
-        check(
-            self._device.device.vkCreateDescriptorPool(
-                pool_info,
-                None,
-                byref(self._descriptor_pool),
+        self._descriptor_pool = create_descriptor_pool(
+            self._device,
+            self._gpu_objects,
+            set_count,
+            (
+                (vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, set_count),
+                (vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, set_count),
+                (vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_SAMPLER, set_count),
             ),
-            "vkCreateDescriptorPool",
-        )
-        self._gpu_objects.add(
-            self._descriptor_pool,
-            lambda handle: self._device.device.vkDestroyDescriptorPool(handle, None),
         )
 
     def _create_descriptor_sets(self) -> None:
         image_count = len(self._swapchain.swapchain_images)
 
-        layouts: Array[vk.VkDescriptorSetLayout] = (vk.VkDescriptorSetLayout * image_count)(
-            *([self._descriptor_set_layout] * image_count)
+        self._descriptor_sets = allocate_descriptor_sets(
+            self._device,
+            self._descriptor_pool,
+            self._descriptor_set_layout,
+            image_count,
         )
-
-        alloc_info = vk.VkDescriptorSetAllocateInfo(
-            descriptorPool=self._descriptor_pool,
-            descriptorSetCount=image_count,
-            pSetLayouts=layouts,
-        )
-
-        descriptor_sets: Array[vk.VkDescriptorSet] = (vk.VkDescriptorSet * image_count)()
-        check(
-            result=self._device.device.vkAllocateDescriptorSets(alloc_info, descriptor_sets),
-            op="vkAllocateDescriptorSets",
-        )
-        self._descriptor_sets = list(descriptor_sets)
 
         # one write per binding per image: the sky UBO (this image's own
         # buffer), the cubemap view (SHADER_READ_ONLY — the upload left it

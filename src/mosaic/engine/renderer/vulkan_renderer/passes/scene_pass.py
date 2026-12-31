@@ -32,12 +32,14 @@ from mosaic.engine.renderer.vulkan_renderer.vulkan_mesh import (
     MESH_VERTEX_BINDINGS,
 )
 from mosaic.engine.renderer.vulkan_renderer.vulkan_render_stage import RenderStage
-from mosaic.engine.utils.path_utils import important_directories
 from mosaic.engine.utils.vulkan.debug import check
+from mosaic.engine.utils.vulkan.descriptors import allocate_descriptor_sets, create_descriptor_pool
 from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
-from mosaic.engine.utils.vulkan.graphics_pipeline import create_graphics_pipeline
+from mosaic.engine.utils.vulkan.graphics_pipeline import (
+    load_pipeline,
+    make_viewport_scissor,
+)
 from mosaic.engine.utils.vulkan.memory import create_mapped_ubo, unmap_and_free_memory
-from mosaic.engine.utils.vulkan.shader import load_shader_module
 from mosaic.engine.utils.vulkan.transition_image_layout import (
     ImageLayoutTransition,
     transition_image_layout,
@@ -524,51 +526,19 @@ class ScenePass(RenderStage):
         )
 
     def _create_graphics_pipeline(self) -> None:
-        # load the shaders (paths are package-relative, so the engine can be
-        # launched from any working directory)
-        shader_dir = important_directories["shaders"]
-        vert_module = load_shader_module(self._device.device, shader_dir / "triangle.vert.spv")
-        frag_module = load_shader_module(self._device.device, shader_dir / "triangle.frag.spv")
-
-        stages = (
-            vk.VkPipelineShaderStageCreateInfo(
-                stage=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_VERTEX_BIT,
-                module=vert_module,
-                pName=b"main",
-            ),
-            vk.VkPipelineShaderStageCreateInfo(
-                stage=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_FRAGMENT_BIT,
-                module=frag_module,
-                pName=b"main",
-            ),
-        )
-
-        (self._pipeline_layout, self._pipeline) = create_graphics_pipeline(
+        (self._pipeline_layout, self._pipeline) = load_pipeline(
             self._device,
-            stages=stages,
+            self._gpu_objects,
+            vertex_shader="triangle.vert.spv",
+            fragment_shader="triangle.frag.spv",
             bindings=MESH_VERTEX_BINDINGS,
             attributes=MESH_VERTEX_ATTRIBUTES,
-            descriptor_set_layouts=(self._descriptor_set_layout,),
-            color_formats=(self._swapchain.swapchain_format,),
+            descriptor_set_layout=self._descriptor_set_layout,
+            color_format=self._swapchain.swapchain_format,
             depth_format=self._targets.depth_format,
             # rasterization samples for MSAA (1 when anti-aliasing is off)
             multisample=self._targets.sample_count,
         )
-
-        # register the layout before the pipeline so the bag destroys the
-        # pipeline first (the layout must outlive the pipeline that uses it)
-        self._gpu_objects.add(
-            self._pipeline_layout,
-            lambda handle: self._device.device.vkDestroyPipelineLayout(handle, None),
-        )
-        self._gpu_objects.add(
-            self._pipeline,
-            lambda handle: self._device.device.vkDestroyPipeline(handle, None),
-        )
-
-        # the shader modules are only needed while the pipeline is created
-        self._device.device.vkDestroyShaderModule(vert_module, None)
-        self._device.device.vkDestroyShaderModule(frag_module, None)
 
         # the pass's only extent-derived state; same refresh on resize
         self._update_viewport_scissor()
@@ -582,20 +552,10 @@ class ScenePass(RenderStage):
         retarget() — nothing else in the pass depends on the extent.
         """
         extent = self._swapchain.swapchain_extent
-        # the viewport: the area of the framebuffer to render to
-        self._viewport = vk.VkViewport(
-            x=0.0,
-            y=float(extent.height),
-            width=float(extent.width),
-            height=-float(extent.height),
-            minDepth=0.0,
-            maxDepth=1.0,
-        )
-        # the scissor: a filter on the area of the framebuffer to render to
-        self._scissor = vk.VkRect2D(
-            offset=vk.VkOffset2D(x=0, y=0),
-            extent=extent,
-        )
+        # the viewport: the area of the framebuffer to render to, the
+        # scissor: a filter on the same area (shared construction, see
+        # make_viewport_scissor)
+        self._viewport, self._scissor = make_viewport_scissor(extent)
 
     def _create_entity_ubos(self) -> None:
         """
@@ -775,69 +735,31 @@ class ScenePass(RenderStage):
         # (swapchain image, entity) pair
         set_count = len(self._swapchain.swapchain_images) * self._store.entity_count
 
-        uniform_buffer_pool_size = vk.VkDescriptorPoolSize(
-            type=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            # every set carries entity + camera + lights UBO writes
-            descriptorCount=3 * set_count,
-        )
-
-        texture_sampler_pool_size = vk.VkDescriptorPoolSize(
-            type=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            descriptorCount=set_count,
-        )
-
-        pool_size = (vk.VkDescriptorPoolSize * 2)(
-            uniform_buffer_pool_size, texture_sampler_pool_size
-        )
-
-        pool_info = vk.VkDescriptorPoolCreateInfo(
-            # allows freeing individual descriptor sets later if a pass ever
-            # needs to release them before the pool itself goes away
-            flags=vk.VkDescriptorPoolCreateFlagBits.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-            maxSets=set_count,
-            poolSizeCount=len(pool_size),
-            pPoolSizes=pool_size,
-        )
-
-        self._descriptor_pool = vk.VkDescriptorPool()
-        check(
-            self._device.device.vkCreateDescriptorPool(
-                pool_info,
-                None,
-                byref(self._descriptor_pool),
+        self._descriptor_pool = create_descriptor_pool(
+            self._device,
+            self._gpu_objects,
+            set_count,
+            (
+                # every set carries entity + camera + lights UBO writes
+                (vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3 * set_count),
+                (vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, set_count),
             ),
-            "vkCreateDescriptorPool",
-        )
-        self._gpu_objects.add(
-            self._descriptor_pool,
-            lambda handle: self._device.device.vkDestroyDescriptorPool(handle, None),
         )
 
     def _create_descriptor_sets(self) -> None:
         image_count = len(self._swapchain.swapchain_images)
         entity_count = self._store.entity_count
-        set_count = image_count * entity_count
-
-        layouts: Array[vk.VkDescriptorSetLayout] = (vk.VkDescriptorSetLayout * set_count)(
-            *([self._descriptor_set_layout] * set_count)
-        )
-
-        alloc_info = vk.VkDescriptorSetAllocateInfo(
-            descriptorPool=self._descriptor_pool,
-            descriptorSetCount=set_count,
-            pSetLayouts=layouts,
-        )
-
-        descriptor_sets: Array[vk.VkDescriptorSet] = (vk.VkDescriptorSet * set_count)()
-        check(
-            result=self._device.device.vkAllocateDescriptorSets(alloc_info, descriptor_sets),
-            op="vkAllocateDescriptorSets",
-        )
 
         # index convention: [image_index][entity_index] — matches the UBO
         # arrays so the record and update paths agree
+        allocated = allocate_descriptor_sets(
+            self._device,
+            self._descriptor_pool,
+            self._descriptor_set_layout,
+            image_count * entity_count,
+        )
         self._descriptor_sets = [
-            list(descriptor_sets[image * entity_count : (image + 1) * entity_count])
+            allocated[image * entity_count : (image + 1) * entity_count]
             for image in range(image_count)
         ]
 
