@@ -40,6 +40,49 @@ def find_memory_type(
     raise RuntimeError(error)
 
 
+def allocate_memory(
+    device: VulkanDevice,
+    requirements: vk.VkMemoryRequirements,
+    properties: int,
+) -> vk.VkDeviceMemory:
+    """
+    Allocate device memory for a resource from its memory requirements.
+
+    The allocate tail every creating helper ends with — requirements →
+    find a suitable memory type → VkMemoryAllocateInfo → vkAllocateMemory →
+    check — was hand-copied per resource type. Binding the memory to its
+    resource (vkBindBufferMemory / vkBindImageMemory) stays with the
+    caller, as does registering the handles with the caller's GpuObjects bag.
+
+    Args:
+        device (VulkanDevice): Vulkan device
+        requirements (vk.VkMemoryRequirements): Memory requirements of the
+            resource this memory is for
+        properties (int): Vulkan memory property flags the allocation must
+            offer (e.g. DEVICE_LOCAL, or HOST_VISIBLE | HOST_COHERENT)
+
+    Returns:
+        vk.VkDeviceMemory: The allocated memory, not yet bound to a resource
+
+    """
+    allocation_info = vk.VkMemoryAllocateInfo(
+        allocationSize=requirements.size,
+        memoryTypeIndex=find_memory_type(
+            type_filter=requirements.memoryTypeBits,
+            properties=properties,
+            memory_properties=device.memory_properties,
+        ),
+    )
+
+    memory = vk.VkDeviceMemory()
+    check(
+        device.device.vkAllocateMemory(allocation_info, None, byref(memory)),
+        "vkAllocateMemory",
+    )
+
+    return memory
+
+
 def create_and_fill_gpu_buffer(
     data: bytes, device: VulkanDevice, usage: int, command_pool: vk.VkCommandPool
 ) -> tuple[vk.VkBuffer, vk.VkDeviceMemory]:
@@ -121,26 +164,7 @@ def create_buffer(
 
     device.device.vkGetBufferMemoryRequirements(buffer, byref(memory_requirements))
 
-    memory_properties = device.memory_properties
-
-    memory_allocate_info = vk.VkMemoryAllocateInfo(
-        allocationSize=memory_requirements.size,
-        memoryTypeIndex=find_memory_type(
-            type_filter=memory_requirements.memoryTypeBits,
-            properties=properties,
-            memory_properties=memory_properties,
-        ),
-    )
-
-    buffer_memory = vk.VkDeviceMemory()
-    check(
-        device.device.vkAllocateMemory(
-            memory_allocate_info,
-            None,
-            byref(buffer_memory),
-        ),
-        "vkAllocateMemory",
-    )
+    buffer_memory = allocate_memory(device, memory_requirements, properties)
 
     check(
         device.device.vkBindBufferMemory(

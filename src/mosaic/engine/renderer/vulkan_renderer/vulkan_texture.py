@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-from ctypes import byref
 from typing import TYPE_CHECKING, override
 
 import vulkan_py as vk
 
 from mosaic.engine.utils.lifecycle.closable import Closable
-from mosaic.engine.utils.vulkan.debug import check
 from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
 from mosaic.engine.utils.vulkan.texture import (
     ImageData,
     calculate_mip_levels,
+    create_sampler,
     create_texture_from_image,
 )
 
@@ -76,32 +75,12 @@ class VulkanTexture(Closable):
 
     def _create_sampler(self) -> None:
         """Create a linear filtering sampler with anisotropic filtering enabled."""
-        sampler_info = vk.VkSamplerCreateInfo(
-            magFilter=vk.VkFilter.VK_FILTER_LINEAR,
-            minFilter=vk.VkFilter.VK_FILTER_LINEAR,
-            mipmapMode=vk.VkSamplerMipmapMode.VK_SAMPLER_MIPMAP_MODE_LINEAR,
-            mipLodBias=0.0,
-            minLod=0.0,
-            maxLod=float(self._mip_levels - 1),
-            addressModeU=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
-            addressModeV=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
-            addressModeW=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
-            anisotropyEnable=vk.VK_TRUE,
-            maxAnisotropy=self._device.physical_device_properties.limits.maxSamplerAnisotropy,
-            compareEnable=vk.VK_FALSE,
-            compareOp=vk.VkCompareOp.VK_COMPARE_OP_ALWAYS,
-            borderColor=vk.VkBorderColor.VK_BORDER_COLOR_INT_OPAQUE_BLACK,
-            unnormalizedCoordinates=vk.VK_FALSE,
-        )
-
-        sampler = vk.VkSampler()
-        check(
-            self._device.device.vkCreateSampler(sampler_info, None, byref(sampler)),
-            "vkCreateSampler",
-        )
-        self._texture_sampler = sampler
-        self._gpu_objects.add(
-            sampler, lambda handle: self._device.device.vkDestroySampler(handle, None)
+        self._texture_sampler = create_sampler(
+            self._device,
+            self._gpu_objects,
+            # clamp at the last mip level of this texture
+            max_lod=float(self._mip_levels - 1),
+            anisotropic=True,
         )
 
     @property

@@ -9,14 +9,17 @@ import vulkan_py as vk
 
 from mosaic.engine.renderer.assets.cubemap import CUBE_FACE_COUNT
 from mosaic.engine.utils.lifecycle.closable import Closable
-from mosaic.engine.utils.vulkan.debug import check
 from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
 from mosaic.engine.utils.vulkan.memory import (
     begin_single_time_commands,
     end_single_time_commands,
-    find_memory_type,
     load_data_to_buffer,
     staging_buffer,
+)
+from mosaic.engine.utils.vulkan.texture import (
+    create_image,
+    create_image_view,
+    create_sampler,
 )
 
 if TYPE_CHECKING:
@@ -67,12 +70,33 @@ class VulkanCubemap(Closable):
         width = cubemap.width
         height = cubemap.height
 
+        # a cubemap is a plain 2D image whose six faces are stacked array
+        # layers, created through the shared util; the create flag is what
+        # marks it as cube-shaped for layout purposes (the sampler's face
+        # selection relies on it)
         (
             self._cubemap_image,
             self._cubemap_image_memory,
-        ) = self._create_image(device, width, height)
+        ) = create_image(
+            device,
+            width,
+            height,
+            tiling=vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
+            usage=vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+            | vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_SAMPLED_BIT,
+            memory_properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            array_layers=CUBE_FACE_COUNT,
+            flags=vk.VkImageCreateFlagBits.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+        )
         self._upload_faces(device, command_pool, cubemap, face_size, width, height)
-        self._create_view(device)
+        # the view type is what makes the sampler interpret the layers as cube
+        # faces instead of a 2D array
+        self._cubemap_image_view = create_image_view(
+            device.device,
+            self._cubemap_image,
+            view_type=vk.VkImageViewType.VK_IMAGE_VIEW_TYPE_CUBE,
+            layer_count=CUBE_FACE_COUNT,
+        )
 
         # the bag destroys the view first, then the image, then frees the
         # memory behind it — the order Vulkan requires for the unit
@@ -83,57 +107,6 @@ class VulkanCubemap(Closable):
         )
 
         self._create_sampler()
-
-    def _create_image(
-        self, device: VulkanDevice, width: int, height: int
-    ) -> tuple[vk.VkImage, vk.VkDeviceMemory]:
-        """Create the six-layer cube-compatible image and its memory."""
-        image_info = vk.VkImageCreateInfo(
-            imageType=vk.VkImageType.VK_IMAGE_TYPE_2D,
-            # the cube layout is a plain 2D image shape — six stacked layers
-            # is all a cubemap is at the Vulkan level
-            format=vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
-            extent=vk.VkExtent3D(width=width, height=height, depth=1),
-            mipLevels=1,
-            arrayLayers=CUBE_FACE_COUNT,
-            samples=vk.VkSampleCountFlagBits.VK_SAMPLE_COUNT_1_BIT,
-            # the flag is what marks the image as cube-shaped for layout
-            # purposes: face selection in the sampler relies on it
-            flags=vk.VkImageCreateFlagBits.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
-            tiling=vk.VkImageTiling.VK_IMAGE_TILING_OPTIMAL,
-            usage=vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSFER_DST_BIT
-            | vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_SAMPLED_BIT,
-            sharingMode=vk.VkSharingMode.VK_SHARING_MODE_EXCLUSIVE,
-            initialLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED,
-        )
-
-        image = vk.VkImage()
-        check(device.device.vkCreateImage(image_info, None, byref(image)), "vkCreateImage")
-
-        memory_requirements = vk.VkMemoryRequirements()
-        device.device.vkGetImageMemoryRequirements(image, byref(memory_requirements))
-
-        allocation_info = vk.VkMemoryAllocateInfo(
-            allocationSize=memory_requirements.size,
-            memoryTypeIndex=find_memory_type(
-                memory_requirements.memoryTypeBits,
-                vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                device.memory_properties,
-            ),
-        )
-
-        image_memory = vk.VkDeviceMemory()
-        check(
-            device.device.vkAllocateMemory(allocation_info, None, byref(image_memory)),
-            "vkAllocateMemory",
-        )
-
-        check(
-            device.device.vkBindImageMemory(image, image_memory, 0),
-            "vkBindImageMemory",
-        )
-
-        return image, image_memory
 
     def _upload_faces(
         self,
@@ -232,69 +205,16 @@ class VulkanCubemap(Closable):
 
             end_single_time_commands(command_buffers, device, command_pool)
 
-    def _create_view(self, device: VulkanDevice) -> None:
-        """Create the cube image view covering all six layers."""
-        view_info = vk.VkImageViewCreateInfo(
-            image=self._cubemap_image,
-            # the view type is what makes the sampler interpret the layers as
-            # cube faces instead of a 2D array
-            viewType=vk.VkImageViewType.VK_IMAGE_VIEW_TYPE_CUBE,
-            format=vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
-            components=vk.VkComponentMapping(
-                r=vk.VkComponentSwizzle.VK_COMPONENT_SWIZZLE_IDENTITY,
-                g=vk.VkComponentSwizzle.VK_COMPONENT_SWIZZLE_IDENTITY,
-                b=vk.VkComponentSwizzle.VK_COMPONENT_SWIZZLE_IDENTITY,
-                a=vk.VkComponentSwizzle.VK_COMPONENT_SWIZZLE_IDENTITY,
-            ),
-            subresourceRange=vk.VkImageSubresourceRange(
-                aspectMask=vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
-                baseMipLevel=0,
-                levelCount=1,
-                baseArrayLayer=0,
-                layerCount=CUBE_FACE_COUNT,
-            ),
-        )
-
-        view = vk.VkImageView()
-        check(
-            device.device.vkCreateImageView(view_info, None, byref(view)),
-            "vkCreateImageView",
-        )
-        self._cubemap_image_view = view
-
     def _create_sampler(self) -> None:
         """Create a linear-direction sampler for the cubemap image."""
-        sampler_info = vk.VkSamplerCreateInfo(
-            magFilter=vk.VkFilter.VK_FILTER_LINEAR,
-            minFilter=vk.VkFilter.VK_FILTER_LINEAR,
-            mipmapMode=vk.VkSamplerMipmapMode.VK_SAMPLER_MIPMAP_MODE_LINEAR,
-            mipLodBias=0.0,
-            minLod=0.0,
+        self._cubemap_sampler = create_sampler(
+            self._device,
+            self._gpu_objects,
             # single mip level (see the class docstring), so no LOD range
-            maxLod=0.0,
-            addressModeU=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
-            addressModeV=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
-            # cubemap addressing is direction-based; W only matters for 3D
-            # textures, REPEAT keeps it well-defined
-            addressModeW=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
-            # no anisotropy: cube filtering is already direction-aware and
-            # the placeholder has no mips to sharpen
-            anisotropyEnable=vk.VK_FALSE,
-            maxAnisotropy=1.0,
-            compareEnable=vk.VK_FALSE,
-            compareOp=vk.VkCompareOp.VK_COMPARE_OP_ALWAYS,
-            borderColor=vk.VkBorderColor.VK_BORDER_COLOR_INT_OPAQUE_BLACK,
-            unnormalizedCoordinates=vk.VK_FALSE,
-        )
-
-        sampler = vk.VkSampler()
-        check(
-            self._device.device.vkCreateSampler(sampler_info, None, byref(sampler)),
-            "vkCreateSampler",
-        )
-        self._cubemap_sampler = sampler
-        self._gpu_objects.add(
-            sampler, lambda handle: self._device.device.vkDestroySampler(handle, None)
+            max_lod=0.0,
+            # cube filtering is already direction-aware and the placeholder
+            # has no mips to sharpen
+            anisotropic=False,
         )
 
     @property

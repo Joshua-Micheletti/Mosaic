@@ -1,5 +1,7 @@
 """Vulkan Texture Util Module."""
 
+from __future__ import annotations
+
 import logging
 import math
 from ctypes import byref, pointer
@@ -10,16 +12,17 @@ import vulkan_py as vk
 
 from mosaic.engine.utils.vulkan.debug import check
 from mosaic.engine.utils.vulkan.memory import (
+    allocate_memory,
     begin_single_time_commands,
     copy_buffer_to_image,
     end_single_time_commands,
-    find_memory_type,
     load_data_to_buffer,
     staging_buffer,
 )
 
 if TYPE_CHECKING:
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
+    from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +72,8 @@ def create_image(
     image_format: vk.VkFormat = vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
     mip_levels: int = 1,
     samples: vk.VkSampleCountFlagBits = vk.VkSampleCountFlagBits.VK_SAMPLE_COUNT_1_BIT,
+    array_layers: int = 1,
+    flags: int = 0,
 ) -> tuple[vk.VkImage, vk.VkDeviceMemory]:
     """
     Create a vulkan image based on the provided settings.
@@ -85,6 +90,11 @@ def create_image(
                           amount of mip levels available
         samples (VkSampleCountFlagBits): Multisample count of the image
                           (1 disables multisampling)
+        array_layers (int): Number of array layers. 1 for regular textures,
+                            6 for cubemaps (their faces are stacked layers
+                            of one 2D image)
+        flags (int): Vulkan image create flags — cubemaps need
+                     VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT
 
     Returns:
         tuple[vk.VkImage, vk.VkDeviceMemory]: Created image and its associated memory
@@ -98,12 +108,13 @@ def create_image(
         format=image_format,
         extent=vk.VkExtent3D(width=width, height=height, depth=1),
         mipLevels=mip_levels,
-        arrayLayers=1,
+        arrayLayers=array_layers,
         samples=samples,
         tiling=tiling,
         usage=usage,
         sharingMode=vk.VkSharingMode.VK_SHARING_MODE_EXCLUSIVE,
         initialLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED,
+        flags=flags,
     )
 
     image = vk.VkImage()
@@ -116,24 +127,7 @@ def create_image(
         byref(memory_requirements),
     )
 
-    allocation_info = vk.VkMemoryAllocateInfo(
-        allocationSize=memory_requirements.size,
-        memoryTypeIndex=find_memory_type(
-            memory_requirements.memoryTypeBits,
-            memory_properties,
-            device.memory_properties,
-        ),
-    )
-
-    image_memory = vk.VkDeviceMemory()
-    check(
-        device.device.vkAllocateMemory(
-            allocation_info,
-            None,
-            byref(image_memory),
-        ),
-        "vkAllocateMemory",
-    )
+    image_memory = allocate_memory(device, memory_requirements, memory_properties)
 
     check(
         device.device.vkBindImageMemory(image, image_memory, 0),
@@ -149,6 +143,8 @@ def create_image_view(
     image_format: vk.VkFormat = vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
     image_aspect: vk.VkImageAspectFlagBits = vk.VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT,
     mip_levels: int = 1,
+    view_type: vk.VkImageViewType = vk.VkImageViewType.VK_IMAGE_VIEW_TYPE_2D,
+    layer_count: int = 1,
 ) -> vk.VkImageView:
     """
     Create the image views of the texture image.
@@ -160,6 +156,11 @@ def create_image_view(
         image_aspect (vk.VkImageAspectFlagBits): How the image is used.
         mip_levels (int): Number of mipmaps to generate. Here it's impossible to calculate
         the available mip levels, so make sure to provide an available one for the image
+        view_type (vk.VkImageViewType): How the layers are interpreted — 2D for
+        textures, CUBE for cubemaps (the sampler picks a face from a direction
+        vector instead of a layer index)
+        layer_count (int): Array layers the view covers — 1 for textures,
+        CUBE_FACE_COUNT for cubemaps
 
     Returns:
         vk.VkImageView: The created image view.
@@ -167,7 +168,7 @@ def create_image_view(
     """
     create_info = vk.VkImageViewCreateInfo(
         image=texture_image,
-        viewType=vk.VkImageViewType.VK_IMAGE_VIEW_TYPE_2D,
+        viewType=view_type,
         format=image_format,
         components=vk.VkComponentMapping(
             r=vk.VkComponentSwizzle.VK_COMPONENT_SWIZZLE_IDENTITY,
@@ -180,7 +181,7 @@ def create_image_view(
             baseMipLevel=0,
             levelCount=mip_levels,
             baseArrayLayer=0,
-            layerCount=1,
+            layerCount=layer_count,
         ),
     )
     texture_image_view = vk.VkImageView()
@@ -249,6 +250,77 @@ def create_texture(
 
     # return the created objects
     return texture_image, texture_image_view, texture_image_memory
+
+
+def create_sampler(
+    device: VulkanDevice,
+    bag: GpuObjects,
+    *,
+    max_lod: float,
+    anisotropic: bool,
+) -> vk.VkSampler:
+    """
+    Create a linear-filtering sampler and register it with the owner's bag.
+
+    The sampler creation both GPU wrapper classes used (filtering, address
+    modes, LOD clamp, anisotropy) differed only in the LOD range and whether
+    anisotropy is on — everything else was identical. Registering here means
+    no caller can forget to destroy the sampler: it goes into the same
+    GpuObjects bag as its image, so close() frees it in the safe order.
+
+    Args:
+        device (VulkanDevice): Vulkan device wrapper object
+        bag (GpuObjects): The owner's handle bag; the sampler is registered
+            for destruction at its close()
+        max_lod (float): Clamp on the LOD the sampler reads — the last mip
+            level of the image (pass 0.0 for single-level images, which
+            disables mip filtering entirely)
+        anisotropic (bool): Enable anisotropic filtering at the GPU's
+            maximum supported ratio (a cubemap samples directions, so it
+            has nothing to sharpen and passes False)
+
+    Returns:
+        vk.VkSampler: The created sampler, already registered with the bag
+
+    """
+    if anisotropic:
+        anisotropy_enable = vk.VK_TRUE
+        # beyond the GPU's supported ratio, results are undefined per spec
+        max_anisotropy = device.physical_device_properties.limits.maxSamplerAnisotropy
+    else:
+        anisotropy_enable = vk.VK_FALSE
+        # ignored when anisotropy is off; 1.0 keeps it well-defined
+        max_anisotropy = 1.0
+
+    sampler_info = vk.VkSamplerCreateInfo(
+        magFilter=vk.VkFilter.VK_FILTER_LINEAR,
+        minFilter=vk.VkFilter.VK_FILTER_LINEAR,
+        mipmapMode=vk.VkSamplerMipmapMode.VK_SAMPLER_MIPMAP_MODE_LINEAR,
+        mipLodBias=0.0,
+        minLod=0.0,
+        maxLod=max_lod,
+        addressModeU=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        addressModeV=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        # cubemap addressing is direction-based; W only matters for 3D
+        # textures, REPEAT keeps it well-defined everywhere
+        addressModeW=vk.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        anisotropyEnable=anisotropy_enable,
+        maxAnisotropy=max_anisotropy,
+        compareEnable=vk.VK_FALSE,
+        compareOp=vk.VkCompareOp.VK_COMPARE_OP_ALWAYS,
+        borderColor=vk.VkBorderColor.VK_BORDER_COLOR_INT_OPAQUE_BLACK,
+        unnormalizedCoordinates=vk.VK_FALSE,
+    )
+
+    sampler = vk.VkSampler()
+    check(
+        device.device.vkCreateSampler(sampler_info, None, byref(sampler)),
+        "vkCreateSampler",
+    )
+
+    bag.add(sampler, lambda handle: device.device.vkDestroySampler(handle, None))
+
+    return sampler
 
 
 def create_texture_from_image(
