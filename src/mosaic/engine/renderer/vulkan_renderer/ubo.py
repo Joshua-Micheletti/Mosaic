@@ -28,6 +28,7 @@ padding floats anywhere.
 from __future__ import annotations
 
 import struct
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
@@ -64,8 +65,37 @@ def _flatten(matrix: glm.mat4) -> tuple[float, ...]:
     return tuple(float(matrix[column][row]) for column in range(4) for row in range(4))
 
 
+class UniformBuffer(ABC):
+    """
+    Contract every UBO class must fulfill.
+
+    Each subclass represents a fixed layout that mirrors its Slang
+    declaration byte for byte. Two members are required:
+
+    * ``SIZE`` — the packed struct's byte size, part of the shader
+      contract; descriptor ranges and buffer strides derive from it, never
+      from a template instance. Declared as ``ClassVar[int]`` (the same way
+      the concrete classes do it today);
+    * ``to_bytes()`` — pack into GPU readable bytes using the struct
+      format that matches the shader declaration.
+
+    Subclasses are free to have whatever fields their layout requires
+    (matrices, vec3s, floats, sequences); only the pack contract is
+    uniform. The ABC has no state and no methods beyond the abstract
+    signature, so it imposes no cost on the dataclasses that implement it.
+    """
+
+    SIZE: ClassVar[int]
+    """The packed struct's byte size — descriptor ranges derive from this."""
+
+    @abstractmethod
+    def to_bytes(self) -> bytes:
+        """Pack into GPU readable bytes, matching the shader's layout."""
+        ...
+
+
 @dataclass(slots=True)
-class EntityUniformBuffer:
+class EntityUniformBuffer(UniformBuffer):
     """
     Per-entity UBO slice (binding 0): model matrix + material parameters.
 
@@ -106,7 +136,7 @@ class EntityUniformBuffer:
 
 
 @dataclass(slots=True)
-class CameraUniformBuffer:
+class CameraUniformBuffer(UniformBuffer):
     """
     Per-swapchain-image camera UBO (binding 1): view + projection = 128 bytes.
 
@@ -132,7 +162,7 @@ class CameraUniformBuffer:
 
 
 @dataclass(slots=True)
-class LightsUniformBuffer:
+class LightsUniformBuffer(UniformBuffer):
     """
     Per-swapchain-image lights (binding 3): the scene's point lights.
 
