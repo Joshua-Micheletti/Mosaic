@@ -132,6 +132,12 @@ class AssetRegistry:
         albedo: str,
         base_color: glm.vec3 | None = None,
         emissive: glm.vec3 | None = None,
+        *,
+        normal_map: str | None = None,
+        orm_map: str | None = None,
+        emissive_map: str | None = None,
+        roughness: float = 0.5,
+        metallic: float = 0.0,
     ) -> int:
         """
         Register a material under `name` and return its integer ID.
@@ -139,18 +145,30 @@ class AssetRegistry:
         `albedo` is the *texture name* the material samples (it must already
         be registered — the albedo resolves to that texture's interned ID,
         the same integer space the renderer indexes GPU uploads by). The
-        optional tint/emissive default to white/black; everything else on
-        the Material keeps its dataclass default (roughness, metallic) until
-        the PBR work reads them.
+        optional tint/emissive default to white/black.
+
+        The optional map names (`normal_map`, `orm_map`, `emissive_map`)
+        resolve to interned texture IDs the same way, or stay None for an
+        unbound slot; `roughness`/`metallic` are the scalar factors (glTF
+        semantics: they multiply the ORM map's channels when one is bound).
         """
         if name in self._material_names:
             error = f"a material is already registered under the ID {name!r}"
             raise ValueError(error)
+
+        def map_id(texture_name: str | None) -> int | None:
+            return None if texture_name is None else self.texture_id(texture_name)
+
         self._material_resources.append(
             Material(
                 albedo_id=self.texture_id(albedo),
                 base_color=glm.vec3(1.0, 1.0, 1.0) if base_color is None else base_color,
                 emissive=glm.vec3(0.0, 0.0, 0.0) if emissive is None else emissive,
+                normal_map_id=map_id(normal_map),
+                orm_map_id=map_id(orm_map),
+                emissive_map_id=map_id(emissive_map),
+                roughness=roughness,
+                metallic=metallic,
             )
         )
         resource_id = len(self._material_resources) - 1

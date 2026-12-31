@@ -153,7 +153,9 @@ class VulkanRenderer(RenderDriver):
         # frame's work is submitted (non-blocking readback — never stalls)
         self._log_gpu_pass_times()
         result = self._backend.draw_frame(
-            self._command_pool.command_buffers, self._update_render_stages
+            self._command_pool.command_buffers,
+            self._update_render_stages,
+            self._record_render_stages,  # re-record after update
         )
 
         if result == DrawFrameStatus.RECREATE_SWAPCHAIN:
@@ -245,47 +247,67 @@ class VulkanRenderer(RenderDriver):
         self._record_command_buffers()
 
     def _record_command_buffers(self) -> None:
-        # query layout: [image][pass][begin, end] — one contiguous pool
+        # One command buffer per swapchain image. The same per-image
+        # recorder serves the per-frame re-record path (see
+        # _record_render_stages), so the startup and per-frame recordings
+        # can never drift apart.
+        for image_index in range(len(self._command_pool.command_buffers)):
+            self._record_command_buffer(image_index)
+
+    def _record_command_buffer(self, image_index: int) -> None:
+        """
+        Reset, record every pass into, and end one image's command buffer.
+
+        Called once per image at construction/resize, and again per frame
+        after update() (push constants are baked into the command buffer at
+        record time, so per-frame push-data changes need a fresh recording).
+        Resetting a freshly allocated buffer is valid — the spec allows it
+        from any state other than pending — so both callers share this body.
+        """
+        command_buffer = self._command_pool.command_buffers[image_index]
+        check(
+            self._backend.device.device.vkResetCommandBuffer(command_buffer, 0),
+            "vkResetCommandBuffer",
+        )
+        check(
+            self._backend.device.device.vkBeginCommandBuffer(
+                command_buffer, vk.VkCommandBufferBeginInfo()
+            ),
+            "vkBeginCommandBuffer",
+        )
+
+        # query layout: [image][pass][begin, end] — one contiguous pool.
+        # Every execution must find its query slots reset (Vulkan requires
+        # it between uses); resetting at the head of the command buffer
+        # makes each run reset exactly its own image's slots.
         stride = 2 * len(self._passes)
-        for image_index, command_buffer in enumerate(self._command_pool.command_buffers):
-            check(
-                self._backend.device.device.vkBeginCommandBuffer(
-                    command_buffer, vk.VkCommandBufferBeginInfo()
-                ),
-                "vkBeginCommandBuffer",
-            )
+        if self._profiler is not None:
+            self._profiler.reset(command_buffer, image_index * stride, stride)
 
-            # every execution must find its query slots reset (Vulkan requires
-            # it between uses); resetting at the head of the command buffer
-            # makes each run reset exactly its own image's slots
+        for pass_index, render_stage in enumerate(self._passes):
+            # each image's command buffer writes only its own slots, and
+            # an image is never in flight with itself, so the timestamps
+            # need no extra synchronization (see TimestampProfiler). The
+            # measure_call below measures the CPU cost of recording the
+            # pass, not its GPU execution (the timestamp bracket does that)
+            base = image_index * stride + 2 * pass_index
             if self._profiler is not None:
-                self._profiler.reset(command_buffer, image_index * stride, stride)
+                self._profiler.begin(command_buffer, base)
 
-            for pass_index, render_stage in enumerate(self._passes):
-                # each image's command buffer writes only its own slots, and
-                # an image is never in flight with itself, so the timestamps
-                # need no extra synchronization (see TimestampProfiler)
-                base = image_index * stride + 2 * pass_index
-                if self._profiler is not None:
-                    self._profiler.begin(command_buffer, base)
-
-                # record() runs once per image at construction/resize — this
-                # measures the CPU cost of recording the pass, not its GPU
-                # execution (the timestamp bracket above does that)
-                measure_call(
-                    f"{type(render_stage).__name__}.record",
-                    render_stage.record,
-                    command_buffer,
-                    image_index,
-                )
-
-                if self._profiler is not None:
-                    self._profiler.end(command_buffer, base + 1)
-
-            check(
-                self._backend.device.device.vkEndCommandBuffer(command_buffer),
-                "vkEndCommandBuffer",
+            measure_call(
+                f"{type(render_stage).__name__}.record",
+                render_stage.record,
+                command_buffer,
+                image_index,
             )
+
+            if self._profiler is not None:
+                self._profiler.end(command_buffer, base + 1)
+
+        check(
+            self._backend.device.device.vkEndCommandBuffer(command_buffer),
+            "vkEndCommandBuffer",
+        )
 
     def _update_render_stages(self, image_index: int) -> None:
         for render_pass in self._passes:
@@ -297,6 +319,19 @@ class VulkanRenderer(RenderDriver):
                 render_pass.update,
                 image_index,
             )
+
+    def _record_render_stages(self, image_index: int) -> None:
+        """
+        Re-record the acquired image's command buffer after update().
+
+        Push constants are baked into the command buffer at record time, so
+        the per-frame refresh of the entity push rows (ScenePass.update) has
+        to be followed by a fresh recording for the new values to reach the
+        GPU. The backend calls this right after update() and before the
+        submit; the frame fence guarantees the previous execution of this
+        buffer has finished, so the reset is race-free.
+        """
+        self._record_command_buffer(image_index)
 
     def _log_gpu_pass_times(self) -> None:
         """

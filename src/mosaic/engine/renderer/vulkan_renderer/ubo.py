@@ -3,20 +3,18 @@ Uniform buffer objects shared by render stages.
 
 The UBOs are split by how often they change (see ``ScenePass``):
 
-* one **entity** UBO slice per entity (binding 0) — the model matrix plus
-  the material's surface parameters (base color, emissive, roughness,
-  metallic). The matrix half is copied from ``EntityStore``'s packed
-  buffer only when the store's version counter changed (the store
-  recomposes just the entities that moved); the parameter half is static
-  per entity (a material is fixed at placement), so ``ScenePass`` writes
-  it once at pass creation and never again;
-* one **camera** UBO per swapchain image (binding 1) — view + projection,
-  one buffer because they always change together (the camera moves every
-  frame), per-image because several frames are in flight at once. The sky
-  pass reuses this exact layout for its own per-image buffer, with the
-  view matrix's translation column zeroed (rotation-only view);
-* one **lights** UBO per swapchain image (binding 3) — the scene's
+* one **camera** UBO per swapchain image (binding 0) — view + projection
+  + eye position, one buffer because they always change together (the
+  camera moves every frame), per-image because several frames are in
+  flight at once. The sky pass reuses this exact layout for its own
+  per-image buffer, with the view matrix's translation column zeroed
+  (rotation-only view);
+* one **lights** UBO per swapchain image (binding 2) — the scene's
   declared point lights, packed every frame (lights may move every frame).
+
+Per-entity material data (model matrix + surface parameters) is **not** a
+UBO at all: it is a per-draw push-constant block (``MaterialPush``), so
+there is no ring buffer and no descriptor writes for it.
 
 Every struct here mirrors its Slang declaration byte for byte, and every
 field slot carries a real property — the vec3s are grouped so the trailing
@@ -43,16 +41,13 @@ if TYPE_CHECKING:
 # LightsUbo hardcodes the same number; changing one means changing both
 MAX_LIGHTS = 16
 
-# the byte size of the model-matrix half of an EntityUbo slice — where the
-# material's surface parameters begin (ScenePass writes the two halves
-# separately: matrices per frame, parameters once)
-MODEL_MATRIX_BYTES = 64
-
 # struct format strings — each is the byte-for-byte mirror of its Slang
 # declaration, and the single source of truth for both to_bytes() and the
-# class's SIZE constant (descriptor ranges, buffer strides)
-_ENTITY_FORMAT = "<24f"
-_CAMERA_FORMAT = "<32f"
+# class's SIZE constant (descriptor ranges, buffer strides). The material
+# push format is shared with ScenePass, which packs the per-entity rows
+# straight into vkCmdPushConstants
+_CAMERA_FORMAT = "<36f"
+MATERIAL_PUSH_FORMAT = "<28f"
 
 
 def _flatten(matrix: glm.mat4) -> tuple[float, ...]:
@@ -95,18 +90,27 @@ class UniformBuffer(ABC):
 
 
 @dataclass(slots=True)
-class EntityUniformBuffer(UniformBuffer):
+class MaterialPush:
     """
-    Per-entity UBO slice (binding 0): model matrix + material parameters.
+    Per-draw material push-constant block (PBR_PLAN.md §6) — 112 bytes.
 
-    96 bytes total: the 64-byte matrix (see ``MODEL_MATRIX_BYTES``)
-    followed by two fully-packed vec4s with no padding floats — the vec3s
-    share each 16-byte slot with the scalar parameters (base color +
-    roughness, then metallic + emissive), and the shader decodes the
-    channels accordingly. Every field is 16-byte aligned and the whole
-    struct is a multiple of 16, so the layout is identical under any
-    packing rule. Roughness/metallic ride along for the PBR future — the
-    current flat shading model reads only base_color and emissive.
+    Not a UBO: this is the byte layout ScenePass hands to
+    ``vkCmdPushConstants`` once per draw, so the model matrix and the
+    material's scalars never occupy device memory or a descriptor at all.
+    The Slang mirror is the ``EntityParams`` struct + ``[[vk::push_constant]]``
+    declaration in triangle.vert/frag.slang, laid out under the same std430
+    rules this class packs by — the matrix (64 B, column-major) then three
+    fully-packed vec4s with zero padding floats:
+
+    * ``base_color_rough`` — rgb = tint, a = roughness factor;
+    * ``metallic_emissive`` — x = metallic factor, yzw = emissive color;
+    * ``material`` — x = flags bitmask (1 = normal map, 2 = ORM map,
+      8 = emissive map; bits 3-7 reserved), yzw = reserved scalars.
+
+    At 112 bytes the block fits Vulkan's guaranteed 128-byte push-constant
+    minimum with headroom; ScenePass logs the device's actual limit at
+    startup (the per-material UBO escape hatch exists only if a future
+    block ever outgrows it).
     """
 
     model: glm.mat4
@@ -114,15 +118,16 @@ class EntityUniformBuffer(UniformBuffer):
     roughness: float
     metallic: float
     emissive: glm.vec3
+    flags: int
 
-    # the packed struct's byte size — part of the shader contract; the
-    # descriptor stride derives from it, never from a template instance
-    SIZE: ClassVar[int] = struct.calcsize(_ENTITY_FORMAT)
+    # the packed block's byte size (112) — part of the shader contract; the
+    # pipeline layout's push-constant range derives from it
+    SIZE: ClassVar[int] = struct.calcsize(MATERIAL_PUSH_FORMAT)
 
     def to_bytes(self) -> bytes:
-        """Pack into GPU readable bytes: 24 floats, column-major matrix first."""
+        """Pack into the 28 floats the shaders read: matrix first, then the vec4s."""
         return struct.pack(
-            _ENTITY_FORMAT,
+            MATERIAL_PUSH_FORMAT,
             *_flatten(self.model),
             self.base_color.x,
             self.base_color.y,
@@ -132,39 +137,59 @@ class EntityUniformBuffer(UniformBuffer):
             self.emissive.x,
             self.emissive.y,
             self.emissive.z,
+            float(self.flags),
+            # material.yzw — reserved for the scalars that follow (alpha
+            # cutoff, sheen strength, ...); zero until one lands
+            0.0,
+            0.0,
+            0.0,
         )
 
 
 @dataclass(slots=True)
 class CameraUniformBuffer(UniformBuffer):
     """
-    Per-swapchain-image camera UBO (binding 1): view + projection = 128 bytes.
+    Per-swapchain-image camera UBO (binding 0): view + projection + eye = 144 bytes.
 
-    One buffer because view and projection always change together (the
-    camera owns both), so they share a single per-image upload. Only the
-    vertex stage reads it — the flat shading model needs no eye position.
+    One buffer because view, projection and eye always change together (the
+    camera owns all three), so they share a single per-image upload. The
+    eye position (the camera's world-space position, padded to a vec4) is
+    what the fragment stage needs for view-direction vectors — the PBR
+    shading model's light directions and fresnel term (PBR_PLAN.md §5).
 
     SkyPass reuses this exact layout for its own per-image buffer: the
-    same view+projection pack, with the view matrix's translation column
-    zeroed (the sky cube rotates with the camera but never translates with
-    it — see the sky pass's docstring). The layout is the same, so this
+    same view+projection+eye pack, with the view matrix's translation
+    column zeroed (the sky cube rotates with the camera but never
+    translates with it — see the sky pass's docstring; the eye is passed
+    through unchanged, unread by the sky). The layout is the same, so this
     one class owns it and a layout change happens here exactly once.
     """
 
     view: glm.mat4
     proj: glm.mat4
+    eye: glm.vec3
 
     SIZE: ClassVar[int] = struct.calcsize(_CAMERA_FORMAT)
 
     def to_bytes(self) -> bytes:
-        """Pack into GPU readable bytes: 32 floats, column-major matrices first."""
-        return struct.pack(_CAMERA_FORMAT, *_flatten(self.view), *_flatten(self.proj))
+        """Pack into GPU readable bytes: 36 floats, matrices then eye vec4."""
+        return struct.pack(
+            _CAMERA_FORMAT,
+            *_flatten(self.view),
+            *_flatten(self.proj),
+            self.eye.x,
+            self.eye.y,
+            self.eye.z,
+            # eye.w — reserved (the PBR plan's eye vec4 leaves w unused);
+            # zero until a scalar lands there
+            0.0,
+        )
 
 
 @dataclass(slots=True)
 class LightsUniformBuffer(UniformBuffer):
     """
-    Per-swapchain-image lights (binding 3): the scene's point lights.
+    Per-swapchain-image lights (binding 2): the scene's point lights.
 
     A fixed-size array of ``MAX_LIGHTS`` slots keeps the shader's loop a
     constant, branchless count. Unused slots are packed with zero color

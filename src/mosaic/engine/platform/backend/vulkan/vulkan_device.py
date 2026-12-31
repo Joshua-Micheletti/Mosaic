@@ -167,6 +167,17 @@ class VulkanDevice(Closable):
 
         logger.info("Using GPU: %s (graphics family=%s, present family=%s)", name, gfx, present)
 
+        # startup visibility for push-constant budgets: the spec minimum is
+        # 128 bytes and the engine's per-draw material block (MaterialPush
+        # in renderer/vulkan_renderer/ubo.py, 112 bytes) must fit — the log
+        # makes any tighter adapter limit obvious early instead of failing
+        # at pipeline creation. (No import of ubo.py here: platform must
+        # not depend on the renderer layer.)
+        logger.info(
+            "maxPushConstantsSize: %d bytes (spec minimum: 128)",
+            self._physical_device_properties.limits.maxPushConstantsSize,
+        )
+
     def _create_logical_device(self, instance: vk.Instance) -> None:
         # one VkDeviceQueueCreateInfo per *unique* family index is required by
         # the spec; a set collapses graphics == present into a single entry

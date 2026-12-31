@@ -11,8 +11,9 @@ implemented is condensed into the history at the bottom.
 ## What it is
 
 A well-structured learning-grade Vulkan engine: GLFW window → Vulkan
-instance/surface/device/swapchain → a renderer that pre-records one command
-buffer per swapchain image, with per-frame UBO updates, depth buffer, dynamic
+instance/surface/device/swapchain → a renderer that keeps one command
+buffer per swapchain image and re-records it each frame after the
+per-frame CPU updates (push constants and UBOs), with depth buffer, dynamic
 rendering (Vulkan 1.3), synchronization2, mipmapped anisotropic textures, and
 a Slang → SPIR-V shader pipeline. The layering
 (`platform / backend / renderer / render stages / utils`) is clean and the
@@ -117,6 +118,32 @@ polish — all quick-fix bugs and the pass split are done.
 Verified with ruff + ty (+ engine launch for runtime changes); most on
 2026-12-28:
 
+- **PBR lighting (2026-12-31):** implemented per `PBR_PLAN.md` (all 7
+  phases) — metallic/roughness GGX surface model. Cook-Torrance fragment
+  shading (GGX D + Smith height-correlated V + Schlick F, Lambert
+  albedo/π diffuse, AO on ambient only), tangent-space normal maps with
+  CPU area-weighted tangents (float4 loc 3, w = handedness), ORM texture
+  (R = occlusion, G = roughness, B = metallic; factor × texel), emissive
+  maps, and per-purpose texture formats (`TexturePurpose` enum; ALBEDO/
+  EMISSIVE → SRGB, NORMAL/ORM → UNORM). Material data moved from the
+  per-entity UBO ring to Vulkan **push constants** (112 B = float4x4
+  model + three packed float4s, incl. a flags bitmask driving uniform
+  map-presence branches); the entity UBO, its ring and its descriptor
+  writes are deleted. Camera UBO grew to 144 B with the world-space eye.
+  Descriptor set: camera(0), albedo(1), lights(2), normal(3), ORM(4),
+  emissive(5) with engine-wide 1×1 placeholders for absent maps; uploads
+  keyed `(texture id, purpose)`.
+  **Per-frame re-record (found via the invisible-models bug):** push
+  constants are baked into the command buffer at record time, and the
+  renderer only recorded once at startup — every entity drew with a
+  zero model matrix. `VulkanRenderer` now re-records the acquired
+  image's command buffer after `update()` each frame
+  (`_record_render_stages` → shared `_record_command_buffer`), which the
+  command pool's `RESET_COMMAND_BUFFER` flag was designed for all along.
+  Known follow-up (user deferred): the demo scene renders dark — the
+  diffuse is physically scaled (albedo/π) with only a 0.03 ambient
+  placeholder, and the demo materials lack ORM/emissive maps; light
+  intensities need re-authoring for PBR (expected per PBR_PLAN.md §10).
 - **Per-pass CPU + GPU profiling (2026-12-31):** with
   `--performance-metrics`, every render pass is timed on both sides. CPU:
   `measure_call(label, func, ...)` in `utils/telemetry/performance.py`

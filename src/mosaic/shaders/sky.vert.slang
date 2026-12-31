@@ -5,12 +5,14 @@ struct VSInput {
 };
 
 // Per-image sky UBO (binding 0): the camera's view matrix with its
-// translation column zeroed + the projection. Same 128-byte layout as the
-// camera UBO in ubo.py (CameraUniformBuffer — the sky reuses it), mirrored
-// byte for byte.
+// translation column zeroed + the projection + the eye position. Same
+// 144-byte layout as the camera UBO in ubo.py (CameraUniformBuffer — the
+// sky reuses it), mirrored byte for byte. The eye is passed through but
+// never read: the sky sits "at infinity" and has no view direction.
 struct SkyUbo {
     float4x4 view;
     float4x4 proj;
+    float4 eye;  // xyz = world-space camera position (unused here)
 };
 
 [[vk::binding(0, 0)]]

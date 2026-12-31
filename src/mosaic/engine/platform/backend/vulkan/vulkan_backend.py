@@ -93,9 +93,20 @@ class VulkanBackend(Closable):
         check(self._device.device.vkDeviceWaitIdle(), "vkDeviceWaitIdle")
 
     def draw_frame(
-        self, command_buffers: list[vk.VkCommandBuffer], update_frame: Callable[[int], None]
+        self,
+        command_buffers: list[vk.VkCommandBuffer],
+        update_frame: Callable[[int], None],
+        record_frame: Callable[[int], None] | None = None,
     ) -> DrawFrameStatus:
-        """Acquire, submit, and present a frame using renderer-recorded commands."""
+        """
+        Acquire, submit, and present one frame.
+
+        ``update_frame(image_index)`` refreshes the CPU-side per-frame
+        state after the image is acquired. ``record_frame(image_index)``,
+        when given, re-records the image's command buffer — needed when
+        per-draw data (push constants) is baked into the recording at
+        record time, so the update's new values reach the GPU.
+        """
         frame = self._frame_sync.current_frame
         fence = self._frame_sync.in_flight_fences[frame]
         fence_result = self._device.device.vkWaitForFences(1, byref(fence), 1, UINT64_MAX)
@@ -120,6 +131,13 @@ class VulkanBackend(Closable):
             check(result, "vkAcquireNextImageKHR")
 
         update_frame(image_index.value)
+
+        # Re-record before submitting: the renderer bakes per-draw data
+        # (push constants) into the command buffer at record time, so the
+        # update above must be followed by a fresh recording. The fence wait
+        # at the top guarantees this buffer's previous execution finished.
+        if record_frame is not None:
+            record_frame(image_index.value)
 
         self._device.device.vkResetFences(1, byref(fence))
 

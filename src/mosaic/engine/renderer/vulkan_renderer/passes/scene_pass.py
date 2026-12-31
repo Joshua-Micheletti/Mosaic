@@ -14,17 +14,19 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import struct
 from ctypes import byref, pointer
 from typing import TYPE_CHECKING, Any, override
 
 import numpy as np
 import vulkan_py as vk
 
+from mosaic.engine.renderer.assets.texture import TexturePurpose
 from mosaic.engine.renderer.vulkan_renderer.ubo import (
-    MODEL_MATRIX_BYTES,
+    MATERIAL_PUSH_FORMAT,
     CameraUniformBuffer,
-    EntityUniformBuffer,
     LightsUniformBuffer,
+    MaterialPush,
 )
 from mosaic.engine.renderer.vulkan_renderer.vulkan_mesh import (
     MESH_VERTEX_ATTRIBUTES,
@@ -71,31 +73,25 @@ class ScenePass(RenderStage):
     _gpu_objects: GpuObjects
     _viewport: vk.VkViewport
     _scissor: vk.VkRect2D
-    # UBOs split by update frequency (see ubo.py): one big per-image buffer
-    # holding every entity's UBO slice (model matrix + material parameters)
-    # at `entity_index * _entity_ubo_stride`, one small per-image buffer for
-    # the camera (view+proj), and one for the scene's lights. Buffer
-    # handles are kept for the descriptor writes; their memory handles are
-    # owned by the bag (registered where created, destroyed in close()).
-    # the mapped pointers stay `Any`: ctypes' typed pointer
-    # (c_void_p.value) widens to `int | None`, which the check() wrapper's
-    # cast() would reject even though the pointers are always non-None here
-    _entity_ubos: list[vk.VkBuffer]
-    _entity_ubos_mapped: list[Any]
-    _entity_ubo_stride: int
-    # the packed size of one entity UBO slice (96 bytes) — the stride above
-    # is rounded up to a multiple of it, so the copy path needs only the
-    # stride to address rows (_write_model_packed)
-    _entity_ubo_size: int
+    # UBOs split by update frequency (see ubo.py): one small per-image buffer
+    # for the camera (view+proj), one for the scene's lights. Buffer handles
+    # are kept for the descriptor writes; their memory handles are owned by
+    # the bag (registered where created, destroyed in close()). Per-entity
+    # material data is NOT a UBO — it rides in push constants (see
+    # _entity_push_rows). The mapped pointers stay `Any`: ctypes' typed
+    # pointer (c_void_p.value) widens to `int | None`, which the check()
+    # wrapper's cast() would reject even though the pointers are always
+    # non-None here
     _camera_ubos: list[vk.VkBuffer]
     _camera_ubos_mapped: list[Any]
     _lights_ubos: list[vk.VkBuffer]
     _lights_ubos_mapped: list[Any]
-    # the material parameter half of every entity slice, (N, 8) float32 in
-    # shader order (base_color+roughness, metallic+emissive) — static per
-    # entity (a material is fixed at placement), written once per image
-    # buffer at creation and never again
-    _entity_param_rows: np.ndarray
+    # every entity's push-constant block (MaterialPush layout, 28 float32s)
+    # as one row per entity: floats 0-15 are the model matrix (refreshed
+    # from the store every update()), 16-27 the static material parameters
+    # (base_color+roughness, metallic+emissive, flags+reserved) resolved
+    # once through the registry. _record_draw packs one row per draw
+    _entity_push_rows: np.ndarray
     _descriptor_pool: vk.VkDescriptorPool
     _descriptor_set_layout: vk.VkDescriptorSetLayout
     _descriptor_sets: list[list[vk.VkDescriptorSet]]
@@ -107,11 +103,6 @@ class ScenePass(RenderStage):
     # the scene's declared lights — borrowed list; the renderer repacks it
     # into every image's lights UBO each frame (lights may move any frame)
     _lights: Sequence[Light]
-    # the store's models_version each swapchain image has copied into its
-    # model UBO buffer (see update()): per-image tracking is what lets
-    # every image eventually receive every published version — no image
-    # can be left stale the way a consume-once channel could
-    _uploaded_model_versions: list[int]
     _gpu_assets: SceneGpuAssets
     _camera: Camera
     # the frame's depth image and MSAA color targets — borrowed from the
@@ -157,7 +148,7 @@ class ScenePass(RenderStage):
 
         self._create_descriptor_set_layout()
         self._create_graphics_pipeline()
-        self._create_entity_ubos()
+        self._create_entity_push_rows()
         self._create_camera_ubos()
         self._create_lights_ubos()
         self._create_descriptor_pool()
@@ -323,8 +314,9 @@ class ScenePass(RenderStage):
         # draw loop in the static (mesh, texture) sorted order: the loop
         # only rebinds what actually changes between draws — vertex/index
         # buffers when the mesh changes, the descriptor set every draw
-        # (each entity's set points at its own model-UBO slice + the
-        # per-image camera UBO + its texture). Pipeline, viewport, scissor
+        # (each entity's set points at the per-image camera UBO, its four
+        # texture slots and the lights), and the push constants every draw
+        # (the entity's own material block). Pipeline, viewport, scissor
         # and the attachments were bound above and never change in the loop.
         # draw_order and draw_meshes are parallel lists built once with the
         # uploads: the loop is a plain walk — no per-draw array indexing,
@@ -370,6 +362,24 @@ class ScenePass(RenderStage):
                 None,  # pDynamicOffsets
             )
 
+            # this entity's material block: pack its row (MaterialPush
+            # layout) and push it to both stages. The bytes are copied into
+            # the command buffer right here at record time — unlike a UBO,
+            # push constants are never read back from device memory, so
+            # there is no ring, no staging and no version tracking
+            packed_material = struct.pack(
+                MATERIAL_PUSH_FORMAT, *self._entity_push_rows[entity_index]
+            )
+            self._device.device.vkCmdPushConstants(
+                command_buffer,
+                self._pipeline_layout,
+                vk.VkShaderStageFlagBits.VK_SHADER_STAGE_VERTEX_BIT
+                | vk.VkShaderStageFlagBits.VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,  # offset
+                MaterialPush.SIZE,
+                packed_material,
+            )
+
             # draw this entity's mesh: every index of the index buffer, once
             self._device.device.vkCmdDrawIndexed(
                 command_buffer,
@@ -401,6 +411,9 @@ class ScenePass(RenderStage):
         packed_camera = CameraUniformBuffer(
             view=view,
             proj=proj,
+            # world-space camera position — the fragment stage's view
+            # direction for the PBR shading model (PBR_PLAN.md §5)
+            eye=self._camera.position,
         ).to_bytes()
         ctypes.memmove(
             self._camera_ubos_mapped[image_index],
@@ -419,17 +432,15 @@ class ScenePass(RenderStage):
             len(packed_lights),
         )
 
-        # Entity UBOs — the store publishes a version counter each time it
-        # recomposes (core/entity/entity_store.py sync()). This image copies the
-        # packed matrix buffer only when it has not seen that version yet:
-        # frames that change nothing copy nothing, and every swapchain
-        # image eventually receives every version. The write only ever
-        # targets the acquired image, so an in-flight frame keeps reading
-        # the matrices it was submitted with.
-        version = self._store.models_version
-        if version != self._uploaded_model_versions[image_index]:
-            self._write_model_packed(image_index)
-            self._uploaded_model_versions[image_index] = version
+        # Entity push rows: refresh the matrix half from the store's packed
+        # buffer (which it recomposes only for entities that moved). There
+        # is no version gate like the old entity UBO ring had: the rows are
+        # packed into the command buffer at record time, and the renderer
+        # re-records every image's command buffer after update() each frame
+        # (see VulkanRenderer._record_render_stages) — so a CPU-side row
+        # never races the GPU's reads, the bytes live in the command buffer
+        # itself, not in device memory.
+        np.copyto(self._entity_push_rows[:, :16], self._store.models_packed)
 
     @override
     def retarget(self, swapchain: VulkanSwapchain, targets: RenderTargets) -> None:
@@ -466,10 +477,14 @@ class ScenePass(RenderStage):
 
     def _create_descriptor_set_layout(self) -> None:
         # the bindings must match the shader's layout declarations:
-        # binding 0 = entity UBO (matrix + material parameters — read by
-        # both stages), binding 1 = camera UBO (view+proj, vertex stage
-        # only), binding 2 = texture+sampler, binding 3 = lights
-        entity_ubo_layout_binding = vk.VkDescriptorSetLayoutBinding(
+        # binding 0 = camera UBO (view+proj+eye — vertex stage reads the
+        # matrices, the fragment stage the eye position), binding 1 =
+        # albedo texture+sampler, binding 2 = lights UBO, bindings 3-5 =
+        # the optional map slots (normal, ORM, emissive — real upload or
+        # engine-wide placeholder, PBR_PLAN.md §3/§6). The per-entity
+        # material data has no binding at all — it rides in push constants
+        # (see the pipeline layout's push-constant range)
+        camera_ubo_layout_binding = vk.VkDescriptorSetLayoutBinding(
             binding=0,
             descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             descriptorCount=1,
@@ -477,32 +492,37 @@ class ScenePass(RenderStage):
             | vk.VkShaderStageFlagBits.VK_SHADER_STAGE_FRAGMENT_BIT,
         )
 
-        camera_ubo_layout_binding = vk.VkDescriptorSetLayoutBinding(
+        albedo_sampler_layout_binding = vk.VkDescriptorSetLayoutBinding(
             binding=1,
-            descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            descriptorCount=1,
-            stageFlags=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_VERTEX_BIT,
-        )
-
-        texture_sampler_layout_binding = vk.VkDescriptorSetLayoutBinding(
-            binding=2,
             descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             descriptorCount=1,
             stageFlags=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_FRAGMENT_BIT,
         )
 
         lights_ubo_layout_binding = vk.VkDescriptorSetLayoutBinding(
-            binding=3,
+            binding=2,
             descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             descriptorCount=1,
             stageFlags=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_FRAGMENT_BIT,
         )
 
-        bindings = (vk.VkDescriptorSetLayoutBinding * 4)(
-            entity_ubo_layout_binding,
+        # the three optional map slots share one shape — built from the
+        # same template so the three rows can never drift apart
+        def map_slot_binding(binding: int) -> vk.VkDescriptorSetLayoutBinding:
+            return vk.VkDescriptorSetLayoutBinding(
+                binding=binding,
+                descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                descriptorCount=1,
+                stageFlags=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_FRAGMENT_BIT,
+            )
+
+        bindings = (vk.VkDescriptorSetLayoutBinding * 6)(
             camera_ubo_layout_binding,
-            texture_sampler_layout_binding,
+            albedo_sampler_layout_binding,
             lights_ubo_layout_binding,
+            map_slot_binding(3),  # normal map
+            map_slot_binding(4),  # ORM map
+            map_slot_binding(5),  # emissive map
         )
 
         ubo_layout_info = vk.VkDescriptorSetLayoutCreateInfo(
@@ -525,6 +545,21 @@ class ScenePass(RenderStage):
         )
 
     def _create_graphics_pipeline(self) -> None:
+        # the per-draw material block (MaterialPush layout, 112 bytes): one
+        # push-constant range covering both stages — the vertex stage reads
+        # the model matrix, the fragment stage the material scalars. Under
+        # dynamic rendering push constants need no barriers: command order
+        # defines visibility and updating them never invalidates the
+        # pipeline
+        material_push_range = (
+            vk.VkPushConstantRange(
+                offset=0,
+                size=MaterialPush.SIZE,
+                stageFlags=vk.VkShaderStageFlagBits.VK_SHADER_STAGE_VERTEX_BIT
+                | vk.VkShaderStageFlagBits.VK_SHADER_STAGE_FRAGMENT_BIT,
+            ),
+        )
+
         (self._pipeline_layout, self._pipeline) = load_pipeline(
             self._device,
             self._gpu_objects,
@@ -533,10 +568,12 @@ class ScenePass(RenderStage):
             bindings=MESH_VERTEX_BINDINGS,
             attributes=MESH_VERTEX_ATTRIBUTES,
             descriptor_set_layout=self._descriptor_set_layout,
+            push_constant_ranges=material_push_range,
             color_format=self._swapchain.swapchain_format,
             depth_format=self._targets.depth_format,
             # rasterization samples for MSAA (1 when anti-aliasing is off)
             multisample=self._targets.sample_count,
+            cull_mode=vk.VkCullModeFlagBits.VK_CULL_MODE_BACK_BIT,
         )
 
         # the pass's only extent-derived state; same refresh on resize
@@ -556,77 +593,41 @@ class ScenePass(RenderStage):
         # make_viewport_scissor)
         self._viewport, self._scissor = make_viewport_scissor(extent)
 
-    def _create_entity_ubos(self) -> None:
+    def _create_entity_push_rows(self) -> None:
         """
-        Create the per-image entity-UBO big buffers and fill them once.
+        Allocate the per-entity push-constant row table (MaterialPush layout).
 
-        All of an image's entity UBO slices (model matrix + material
-        parameters) live in a *single* host-visible buffer at
-        `entity_index * stride` offsets, so the scene costs one allocation
-        + one mapping per swapchain image instead of one per entity (10k
-        entities: 10k allocations -> 3). Descriptor writes point into it
-        with byte offsets, which Vulkan allows as long as every offset is
-        a multiple of `minUniformBufferOffsetAlignment` — hence the stride
-        query below.
-
-        The buffers are filled here (not lazily on the first update)
-        because a pass recreation on resize must not hand the GPU garbage.
-        The matrix half starts as a copy of the store's packed buffer (the
-        store pre-composes every entity's matrix when it is placed), and
-        the static material parameter half is written once and never again
-        (a material is fixed at placement). From there on, each image picks
-        up every matrix version the store publishes on its next update (see
-        update() and _uploaded_model_versions).
+        One 28-float row per entity, in the block's byte order: the model
+        matrix (floats 0-15) is refreshed from the store every update();
+        the material parameters (16-27) are static per entity — resolved
+        once through the registry here, since a material is fixed at
+        placement. There is no ring buffer and no version tracking: the
+        rows are packed into the command buffer at record time (see
+        _record_draw), so they never live in device memory the GPU reads
+        back later.
         """
-        entity_size = EntityUniformBuffer.SIZE
-        alignment = self._device.physical_device_properties.limits.minUniformBufferOffsetAlignment
-        # descriptor offsets must be multiples of the alignment. The slice
-        # size (96 bytes) is not necessarily a multiple of it (it is not
-        # for alignment 64), so the stride rounds UP to a multiple of the
-        # alignment instead of taking the max — max(96, 64) would not be a
-        # valid offset stride.
-        self._entity_ubo_stride = -(-entity_size // alignment) * alignment
-        self._entity_ubo_size = entity_size
-
-        entity_count = self._store.entity_count
-
-        # the material parameter half of every slice — 8 float32s in shader
-        # order (base_color+roughness, then metallic+emissive) — resolved
-        # once through the registry. Materials are fixed at placement, so
-        # this table never changes afterwards.
         material_ids = self._store.material_ids
-        self._entity_param_rows = np.zeros((material_ids.shape[0], 8), dtype=np.float32)
+        rows = np.zeros((material_ids.shape[0], 28), dtype=np.float32)
         for row, material_id in enumerate(material_ids):
             material = self._registry.material_at(int(material_id))
-            self._entity_param_rows[row, 0:3] = material.base_color
-            self._entity_param_rows[row, 3] = material.roughness
-            self._entity_param_rows[row, 4] = material.metallic
-            self._entity_param_rows[row, 5:8] = material.emissive
-
-        # a zero-size VkBuffer is illegal; keep at least one UBO's worth
-        buffer_size = max(entity_count * self._entity_ubo_stride, entity_size)
-
-        image_count = len(self._swapchain.swapchain_images)
-        self._entity_ubos, self._entity_ubos_mapped = create_mapped_ubo_ring(
-            self._device, self._gpu_objects, buffer_size, image_count
-        )
-
-        # initial fill: every image's buffer starts as a copy of the store's
-        # packed matrices (a strided numpy copy, one call per image) plus the
-        # once-written parameter halves, and the per-image version trackers
-        # start at the current version — the next sync that changes anything
-        # bumps it, and every image picks that up
-        self._uploaded_model_versions = [self._store.models_version] * image_count
-        param_start = MODEL_MATRIX_BYTES // 4  # slice float index of the param half
-        param_width = self._entity_param_rows.shape[1]
-        for image_index in range(image_count):
-            # the parameter half is written once, here, and never touched
-            # again (only the matrix half is re-copied by update())
-            np.copyto(
-                self._entity_slice_view(image_index)[:, param_start : param_start + param_width],
-                self._entity_param_rows,
-            )
-            self._write_model_packed(image_index)
+            rows[row, 16:19] = material.base_color
+            rows[row, 19] = material.roughness
+            rows[row, 20] = material.metallic
+            rows[row, 21:24] = material.emissive
+            # flags bitmask (MaterialPush.material.x): which texture slots
+            # this material binds — 1 = normal map, 2 = ORM map, 8 =
+            # emissive map (bits 3-7 reserved for future map types,
+            # PBR_PLAN.md §6). The shader branches on these bits to decide
+            # whether to sample the slot at all
+            flags = 0
+            if material.normal_map_id is not None:
+                flags |= 1
+            if material.orm_map_id is not None:
+                flags |= 2
+            if material.emissive_map_id is not None:
+                flags |= 8
+            rows[row, 24] = float(flags)
+        self._entity_push_rows = rows
 
     def _create_camera_ubos(self) -> None:
         """
@@ -660,48 +661,11 @@ class ScenePass(RenderStage):
             len(self._swapchain.swapchain_images),
         )
 
-    def _entity_slice_view(self, image_index: int) -> np.ndarray:
-        """
-        Writable float32 view of one image's entity-UBO buffer.
-
-        The view is (entity_count, stride/4). It is a numpy view over the
-        *mapped* device memory (host-coherent), so
-        every write through it lands directly in the buffer the GPU reads —
-        no staging, no explicit flush. The rows are strided: the slice
-        stride may exceed the 96-byte slice size when the driver demands
-        more offset alignment.
-        """
-        return np.ctypeslib.as_array(
-            ctypes.cast(
-                self._entity_ubos_mapped[image_index].value,
-                ctypes.POINTER(ctypes.c_float),
-            ),
-            shape=(self._store.entity_count, self._entity_ubo_stride // 4),
-        )
-
-    def _write_model_packed(self, image_index: int) -> None:
-        """
-        Copy the store's packed matrix buffer into one image's entity buffer.
-
-        The store keeps every entity's matrix back to back as 16
-        column-major float32s (64 bytes each). In the entity-UBO buffer the
-        matrices are NOT back to back — each 96-byte slice ends with the
-        static material parameters — so this is a strided copy: a single
-        numpy copyto at C speed writes the 16 source floats into the first
-        16 floats of every slice (the parameter half is written once at
-        creation and never touched here).
-        """
-        packed = self._store.models_packed
-        # a strided destination view: [:, :16] of every slice, row stride =
-        # _entity_ubo_stride / 4 floats; copyto handles the stride in C
-        np.copyto(
-            self._entity_slice_view(image_index)[:, : MODEL_MATRIX_BYTES // 4],
-            packed,
-        )
-
     def _create_descriptor_pool(self) -> None:
-        # three UBOs (entity + camera + lights) + one texture sampler per
-        # (swapchain image, entity) pair
+        # two UBOs (camera + lights) + four texture samplers (albedo + the
+        # three optional map slots, real or placeholder — every set binds
+        # all four) per (swapchain image, entity) pair. The per-entity
+        # material data rides in push constants and needs no descriptor
         set_count = len(self._swapchain.swapchain_images) * self._store.entity_count
 
         self._descriptor_pool = create_descriptor_pool(
@@ -709,9 +673,9 @@ class ScenePass(RenderStage):
             self._gpu_objects,
             set_count,
             (
-                # every set carries entity + camera + lights UBO writes
-                (vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3 * set_count),
-                (vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, set_count),
+                # every set carries camera + lights UBO writes
+                (vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * set_count),
+                (vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * set_count),
             ),
         )
 
@@ -732,52 +696,59 @@ class ScenePass(RenderStage):
             for image in range(image_count)
         ]
 
-        # the byte ranges of the three UBO kinds — taken from the UBO
+        # the byte ranges of the two UBO kinds — taken from the UBO
         # classes' SIZE constants (the same contract to_bytes() packs by)
-        entity_range = EntityUniformBuffer.SIZE
         camera_range = CameraUniformBuffer.SIZE
         lights_range = LightsUniformBuffer.SIZE
 
         # Batched writes: instead of one vkUpdateDescriptorSets call per
         # entity (300k calls for a 100k-entity grid), one contiguous write
-        # array per image — [entity, camera, texture, lights] per entity, in
-        # entity order — submitted in a single call. The driver copies the
-        # struct contents at call time, so everything the writes point into
-        # only needs to outlive the call.
+        # array per image — [camera, albedo, lights, normal, ORM, emissive]
+        # per entity, in entity order — submitted in a single call. The
+        # driver copies the struct contents at call time, so everything the
+        # writes point into only needs to outlive the call. (The per-entity
+        # material data has no write at all: it rides in push constants,
+        # packed at record time.)
         #
         # The writes point into three small tables (all locals here, so
         # they stay alive until each call returns):
-        #   * one VkDescriptorBufferInfo per entity — its offset into the
-        #     image's big entity-UBO buffer varies (alignment-safe by
-        #     construction: the stride was chosen for that in
-        #     _create_entity_ubos),
         #   * one VkDescriptorBufferInfo per image for the camera and one
         #     for the lights — each the same for every entity of that image,
-        #   * one VkDescriptorImageInfo per *unique* texture ID — a scene
-        #     shares a handful of textures across its entities, so nearly
-        #     every texture write points at the same struct.
-        # Pointers into the per-entity table are built by casting the table's
-        # base address plus the element stride; a cast pointer does NOT keep
-        # its target alive, which is why the owning structs are stored
-        # alongside the pointers.
-        texture_structs: dict[int, vk.VkDescriptorImageInfo] = {}
+        #   * one VkDescriptorImageInfo per *unique* (texture ID, purpose)
+        #     pair — a scene shares a handful of textures across its
+        #     entities, so nearly every texture write points at the same
+        #     struct. An absent optional slot resolves to its engine-wide
+        #     placeholder, so every binding is always written.
+        # A cast pointer does NOT keep its target alive, which is why the
+        # owning structs are stored alongside the pointers.
+        texture_structs: dict[tuple[int, TexturePurpose], vk.VkDescriptorImageInfo] = {}
         # the pointers stay `Any`: ctypes' pointer type (POINTER(X)) cannot
         # be spelled as a type expression (the type checker rejects the
         # subscript), so no concrete annotation exists for these
-        texture_ptrs: dict[int, Any] = {}
+        texture_ptrs: dict[tuple[int, TexturePurpose], Any] = {}
+
+        def texture_ptr_for(entity_index: int, purpose: TexturePurpose) -> Any:  # noqa: ANN401 —
+            # the returned ctypes pointer type (POINTER(X)) cannot be spelled
+            # as a type expression — the same reason the dict above is Any
+            """The cached descriptor-image pointer for this entity's (ID, purpose) texture."""
+            texture_id = int(self._gpu_assets.map_ids(purpose)[entity_index])
+            key = (texture_id, purpose)
+            ptr = texture_ptrs.get(key)
+            if ptr is None:
+                gpu_texture = self._gpu_assets.texture_for(texture_id, purpose)
+                texture_structs[key] = vk.VkDescriptorImageInfo(
+                    sampler=gpu_texture.sampler,
+                    imageView=gpu_texture.image_view,
+                    imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                )
+                ptr = ctypes.cast(
+                    ctypes.addressof(texture_structs[key]),
+                    ctypes.POINTER(vk.VkDescriptorImageInfo),
+                )
+                texture_ptrs[key] = ptr
+            return ptr
 
         for image_index in range(image_count):
-            # the entity slice table for this image, filled once
-            entity_infos = (vk.VkDescriptorBufferInfo * entity_count)()
-            for entity_index in range(entity_count):
-                entity_infos[entity_index] = vk.VkDescriptorBufferInfo(
-                    buffer=self._entity_ubos[image_index],
-                    offset=entity_index * self._entity_ubo_stride,
-                    range=entity_range,
-                )
-            entity_base = ctypes.addressof(entity_infos)
-            entity_step = ctypes.sizeof(vk.VkDescriptorBufferInfo)
-
             # the camera and lights writes each point at the whole per-image
             # buffer; one struct and one pointer object per kind, shared by
             # all of that image's writes
@@ -800,64 +771,68 @@ class ScenePass(RenderStage):
                 ctypes.POINTER(vk.VkDescriptorBufferInfo),
             )
 
-            writes = (vk.VkWriteDescriptorSet * (entity_count * 4))()
+            writes = (vk.VkWriteDescriptorSet * (entity_count * 6))()
             for entity_index in range(entity_count):
-                # the texture write is static: set once here, only the UBO
-                # contents change per frame. The material -> albedo ID
+                # every texture write is static: set once here, only the UBO
+                # contents change per frame. The material -> texture ID
                 # resolution was done once in the GPU-assets layer (which
-                # keys its uploads the same way), so this only reads the
-                # ID column — no per-entity Python objects on the hot path
-                texture_id = int(self._gpu_assets.albedo_ids[entity_index])
-                texture_ptr = texture_ptrs.get(texture_id)
-                if texture_ptr is None:
-                    gpu_texture = self._gpu_assets.texture_for(texture_id)
-                    texture_structs[texture_id] = vk.VkDescriptorImageInfo(
-                        sampler=gpu_texture.sampler,
-                        imageView=gpu_texture.image_view,
-                        imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    )
-                    texture_ptr = ctypes.cast(
-                        ctypes.addressof(texture_structs[texture_id]),
-                        ctypes.POINTER(vk.VkDescriptorImageInfo),
-                    )
-                    texture_ptrs[texture_id] = texture_ptr
+                # keys its uploads the same way, and resolves an absent
+                # optional slot to its placeholder), so this only reads the
+                # ID columns — no per-entity Python objects on the hot path
+                albedo_ptr = texture_ptr_for(entity_index, TexturePurpose.ALBEDO)
+                normal_ptr = texture_ptr_for(entity_index, TexturePurpose.NORMAL)
+                orm_ptr = texture_ptr_for(entity_index, TexturePurpose.ORM)
+                emissive_ptr = texture_ptr_for(entity_index, TexturePurpose.EMISSIVE)
 
                 dst_set = self._descriptor_sets[image_index][entity_index]
-                base = entity_index * 4
+                base = entity_index * 6
                 writes[base] = vk.VkWriteDescriptorSet(
                     dstSet=dst_set,
                     dstBinding=0,
                     dstArrayElement=0,
                     descriptorCount=1,
                     descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                    pBufferInfo=ctypes.cast(
-                        entity_base + entity_index * entity_step,
-                        ctypes.POINTER(vk.VkDescriptorBufferInfo),
-                    ),
+                    pBufferInfo=camera_ptr,
                 )
                 writes[base + 1] = vk.VkWriteDescriptorSet(
                     dstSet=dst_set,
                     dstBinding=1,
                     dstArrayElement=0,
                     descriptorCount=1,
-                    descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                    pBufferInfo=camera_ptr,
+                    descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    pImageInfo=albedo_ptr,
                 )
                 writes[base + 2] = vk.VkWriteDescriptorSet(
                     dstSet=dst_set,
                     dstBinding=2,
                     dstArrayElement=0,
                     descriptorCount=1,
-                    descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                    pImageInfo=texture_ptr,
+                    descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                    pBufferInfo=lights_ptr,
                 )
                 writes[base + 3] = vk.VkWriteDescriptorSet(
                     dstSet=dst_set,
                     dstBinding=3,
                     dstArrayElement=0,
                     descriptorCount=1,
-                    descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                    pBufferInfo=lights_ptr,
+                    descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    pImageInfo=normal_ptr,
+                )
+                writes[base + 4] = vk.VkWriteDescriptorSet(
+                    dstSet=dst_set,
+                    dstBinding=4,
+                    dstArrayElement=0,
+                    descriptorCount=1,
+                    descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    pImageInfo=orm_ptr,
+                )
+                writes[base + 5] = vk.VkWriteDescriptorSet(
+                    dstSet=dst_set,
+                    dstBinding=5,
+                    dstArrayElement=0,
+                    descriptorCount=1,
+                    descriptorType=vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    pImageInfo=emissive_ptr,
                 )
 
             # one call for the whole image's writes. Not wrapped in

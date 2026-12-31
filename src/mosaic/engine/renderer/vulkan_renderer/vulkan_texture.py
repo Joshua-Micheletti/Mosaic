@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, override
 
 import vulkan_py as vk
 
+from mosaic.engine.renderer.assets.texture import TexturePurpose
 from mosaic.engine.utils.lifecycle.closable import Closable
 from mosaic.engine.utils.vulkan.gpu_objects import GpuObjects
 from mosaic.engine.utils.vulkan.texture import (
@@ -18,6 +19,19 @@ from mosaic.engine.utils.vulkan.texture import (
 if TYPE_CHECKING:
     from mosaic.engine.platform.backend.vulkan.vulkan_device import VulkanDevice
     from mosaic.engine.renderer.assets.texture import Texture
+
+# the purpose → image-format table (PBR_PLAN.md §3): color-bearing purposes
+# (albedo, emissive) upload as SRGB so the hardware decodes them for free
+# during sampling; data maps (normals, ORM) stay UNORM — an sRGB decode of
+# encoded vector/channel data would corrupt it. Every purpose gets the same
+# sampler: LINEAR + anisotropic with full mipmaps (mips soften distant
+# normal/ORM detail, which is the standard behavior).
+_IMAGE_FORMAT_BY_PURPOSE: dict[TexturePurpose, vk.VkFormat] = {
+    TexturePurpose.ALBEDO: vk.VkFormat.VK_FORMAT_R8G8B8A8_SRGB,
+    TexturePurpose.EMISSIVE: vk.VkFormat.VK_FORMAT_R8G8B8A8_SRGB,
+    TexturePurpose.NORMAL: vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
+    TexturePurpose.ORM: vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
+}
 
 
 class VulkanTexture(Closable):
@@ -36,6 +50,7 @@ class VulkanTexture(Closable):
         device: VulkanDevice,
         command_pool: vk.VkCommandPool,
         texture: Texture,
+        purpose: TexturePurpose,
     ) -> None:
         self._device = device
 
@@ -58,7 +73,7 @@ class VulkanTexture(Closable):
                 usage=vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSFER_DST_BIT
                 | vk.VkImageUsageFlagBits.VK_IMAGE_USAGE_SAMPLED_BIT,
                 memory_properties=vk.VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                image_format=vk.VkFormat.VK_FORMAT_R8G8B8A8_UNORM,
+                image_format=_IMAGE_FORMAT_BY_PURPOSE[purpose],
                 image=ImageData(image_bytes, image_size, image_width, image_height),
                 mip_levels=self._mip_levels,
             )

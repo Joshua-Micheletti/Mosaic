@@ -238,7 +238,7 @@ class SkyPass(RenderStage):
             self._swapchain.swapchain_extent.width / self._swapchain.swapchain_extent.height,
         )
 
-        packed_sky = CameraUniformBuffer(view=view, proj=proj).to_bytes()
+        packed_sky = CameraUniformBuffer(view=view, proj=proj, eye=self._camera.position).to_bytes()
         ctypes.memmove(
             self._sky_ubos_mapped[image_index],
             packed_sky,
