@@ -84,8 +84,7 @@ src/mosaic/
                                  Texture (no GPU handles — multi-backend);
                                  AssetRegistry lives in core/entity/
       vulkan_renderer/           VulkanRenderer + per-pass classes
-        scene_pass.py            ScenePass: assets, UBOs, descriptors, depth,
-                                 draw recording
+        passes/                  the render passes (ScenePass, SkyPass)
         vulkan_mesh.py           VulkanMesh: GPU buffers for a Mesh + the
                                  shared MESH_VERTEX_BINDINGS/ATTRIBUTES
         vulkan_texture.py        VulkanTexture: GPU image/view/sampler

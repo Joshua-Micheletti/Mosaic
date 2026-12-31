@@ -9,11 +9,11 @@ import vulkan_py as vk
 
 from mosaic.engine.platform.backend.vulkan.vulkan_backend import DrawFrameStatus
 from mosaic.engine.renderer.render_driver import RenderDriver
+from mosaic.engine.renderer.vulkan_renderer.passes.scene_pass import ScenePass
+from mosaic.engine.renderer.vulkan_renderer.passes.sky_pass import SkyPass
 from mosaic.engine.renderer.vulkan_renderer.present_targets import PresentTargets
 from mosaic.engine.renderer.vulkan_renderer.render_targets import RenderTargets
 from mosaic.engine.renderer.vulkan_renderer.scene_gpu_assets import SceneGpuAssets
-from mosaic.engine.renderer.vulkan_renderer.scene_pass import ScenePass
-from mosaic.engine.renderer.vulkan_renderer.sky_pass import SkyPass
 from mosaic.engine.renderer.vulkan_renderer.vulkan_command_pool import VulkanCommandPool
 from mosaic.engine.utils.config import get_config
 from mosaic.engine.utils.telemetry.performance import measure_call
