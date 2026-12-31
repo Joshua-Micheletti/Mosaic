@@ -163,11 +163,12 @@ class VulkanRenderer(RenderDriver):
     def close(self) -> None:
         """Release renderer resources while the Vulkan device is alive."""
         self._backend.wait_idle()
-        # reverse creation order: passes first (they record against the GPU
-        # assets and the render targets), then the targets (the passes read
-        # them), then the GPU asset uploads, then the command pool. The
-        # store and the registry are borrowed, not owned here — their owner
-        # (Engine) releases them.
+        # teardown in reverse creation order: the passes go first (they
+        # record against the GPU assets and the render targets), then the
+        # profiler, then the targets (which the passes read), then the GPU
+        # asset uploads, and finally the command pool. The store and the
+        # registry are borrowed, not owned here — their owner (Engine)
+        # releases them.
         for render_stage in reversed(self._passes):
             render_stage.close()
         # the profiler was created after the passes, so it goes first here;

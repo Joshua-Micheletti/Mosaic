@@ -34,6 +34,7 @@ import numpy as np
 from pyglm import glm
 
 from mosaic.engine.core.entity.entity_handle import EntityHandle
+from mosaic.engine.utils.math_utils import mat4_upper_3x3_rows
 
 if TYPE_CHECKING:
     from mosaic.engine.core.entity.registry import AssetRegistry
@@ -46,9 +47,9 @@ def _rotation_rows(value: glm.mat4 | np.ndarray | None, count: int) -> np.ndarra
     if value is None:
         return np.tile(np.eye(3, dtype=np.float32), (count, 1, 1))
     if isinstance(value, glm.mat4):
-        # one rotation for the whole batch: the upper-left 3x3 — element
-        # (row r, column c) lives at column c, row r in glm's layout
-        upper = [[value[c][r] for c in range(3)] for r in range(3)]
+        # one rotation for the whole batch: the upper-left 3x3, via the
+        # shared glm layout contract (see utils/math_utils)
+        upper = mat4_upper_3x3_rows(value)
         return np.tile(np.asarray(upper, dtype=np.float32), (count, 1, 1))
     rows = np.asarray(value, dtype=np.float32)
     if rows.shape != (count, 3, 3):

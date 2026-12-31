@@ -32,15 +32,8 @@ def measure[**P, R](func: Callable[P, R]) -> Callable[P, R]:
 
     @wraps(func)
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-        if not get_config().performance_metrics:
-            return func(*args, **kwargs)
-
-        start = perf_counter()
-        try:
-            return func(*args, **kwargs)
-        finally:
-            elapsed_ms = (perf_counter() - start) * 1000
-            logger.info("%s: %.2f ms", function_name, elapsed_ms)
+        # measure_call owns the gating and the time-and-log block
+        return measure_call(function_name, func, *args, **kwargs)
 
     return wrapper
 

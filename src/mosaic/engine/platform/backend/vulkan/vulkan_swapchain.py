@@ -2,7 +2,7 @@
 
 import ctypes
 from ctypes import byref, c_uint32
-from typing import TYPE_CHECKING, Any, override
+from typing import TYPE_CHECKING, override
 
 import vulkan_py as vk
 
@@ -32,7 +32,7 @@ class VulkanSwapchain(Closable):
     _swapchain: vk.VkSwapchainKHR
     _swapchain_format: vk.VkFormat
     _swapchain_extent: vk.VkExtent2D
-    _swapchain_images: list[Any]
+    _swapchain_images: list[vk.VkImage]
     _swapchain_image_views: list[vk.VkImageView]
     _device: VulkanDevice
     _gpu_objects: GpuObjects
@@ -62,7 +62,7 @@ class VulkanSwapchain(Closable):
         return self._swapchain_extent
 
     @property
-    def swapchain_images(self) -> list[Any]:
+    def swapchain_images(self) -> list[vk.VkImage]:
         return self._swapchain_images
 
     @property

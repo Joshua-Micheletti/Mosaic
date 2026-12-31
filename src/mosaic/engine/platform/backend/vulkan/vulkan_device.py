@@ -16,7 +16,6 @@ class VulkanDevice(Closable):
     """Vulkan Device Class."""
 
     _physical_device: vk.VkPhysicalDevice
-    _raw_device: vk.VkDevice
     _device: vk.Device
 
     _graphics_family: int
@@ -31,10 +30,6 @@ class VulkanDevice(Closable):
     @property
     def physical_device(self) -> vk.VkPhysicalDevice:
         return self._physical_device
-
-    @property
-    def raw_device(self) -> vk.VkDevice:
-        return self._raw_device
 
     @property
     def device(self) -> vk.Device:
@@ -246,7 +241,6 @@ class VulkanDevice(Closable):
             instance.vkCreateDevice(self._physical_device, create_info, None, raw_device),
             "vkCreateDevice",
         )
-        self._raw_device = raw_device
         self._device = vk.Device(raw_device)
 
         graphics_queue = vk.VkQueue()

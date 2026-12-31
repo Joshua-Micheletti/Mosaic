@@ -35,6 +35,8 @@ from typing import TYPE_CHECKING
 
 from pyglm import glm
 
+from mosaic.engine.utils.math_utils import mat4_upper_3x3_rows
+
 if TYPE_CHECKING:
     from mosaic.engine.core.entity.entity_store import EntityStore
     from mosaic.engine.renderer.assets.material import Material
@@ -114,12 +116,11 @@ class EntityHandle:
 
     @rotation.setter
     def rotation(self, value: glm.mat4) -> None:
-        # keep the upper-left 3x3: element (row r, column c) lives at
-        # column c, row r in glm's column-major layout. The state stack
-        # stores pure rotations, so any translation/scale baked into the
-        # argument is ignored — use the translation/scale properties for
-        # those
-        self._store.rotation[self._index] = [[value[c][r] for c in range(3)] for r in range(3)]
+        # keep the upper-left 3x3 (shared glm layout contract, see
+        # mat4_upper_3x3_rows). The state stack stores pure rotations, so
+        # any translation/scale baked into the argument is ignored — use
+        # the translation/scale properties for those
+        self._store.rotation[self._index] = mat4_upper_3x3_rows(value)
 
     @property
     def mesh(self) -> Mesh:

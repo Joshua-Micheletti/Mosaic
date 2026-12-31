@@ -91,15 +91,9 @@ class AssetRegistry:
         IDs must be unique; registering the same *file* under two names is
         fine (the cache shares the one loaded Mesh).
         """
-        if name in self._model_names:
-            error = f"a model is already registered under the ID {name!r}"
-            raise ValueError(error)
         # the cache returns the Model wrapper; the registry holds the inner
         # Mesh (pure geometry data) — what the scene actually draws
-        self._model_resources.append(self._model_cache.get(path).mesh)
-        resource_id = len(self._model_resources) - 1
-        self._model_names[name] = resource_id
-        return resource_id
+        return self.register_mesh(name, self._model_cache.get(path).mesh)
 
     def register_mesh(self, name: str, mesh: Mesh) -> int:
         """
@@ -183,6 +177,15 @@ class AssetRegistry:
         self._cubemap_names[name] = resource_id
         return resource_id
 
+    @staticmethod
+    def _require_id(kind: str, names: dict[str, int], name: str) -> int:
+        """The interned ID for `name`, failing loudly when unregistered."""
+        resource_id = names.get(name)
+        if resource_id is None:
+            error = f"no {kind} is registered under the ID {name!r}"
+            raise ValueError(error)
+        return resource_id
+
     def mesh_id(self, name: str) -> int:
         """
         The interned integer ID registered under `name`.
@@ -190,27 +193,15 @@ class AssetRegistry:
         The data layer's lookup (EntityStore.place resolves names once and
         keeps only integers afterwards); a typo fails loudly here.
         """
-        resource_id = self._model_names.get(name)
-        if resource_id is None:
-            error = f"no model is registered under the ID {name!r}"
-            raise ValueError(error)
-        return resource_id
+        return self._require_id("model", self._model_names, name)
 
     def texture_id(self, name: str) -> int:
         """The interned texture ID registered under `name` (see `mesh_id`)."""
-        resource_id = self._texture_names.get(name)
-        if resource_id is None:
-            error = f"no texture is registered under the ID {name!r}"
-            raise ValueError(error)
-        return resource_id
+        return self._require_id("texture", self._texture_names, name)
 
     def material_id(self, name: str) -> int:
         """The interned material ID registered under `name` (see `mesh_id`)."""
-        resource_id = self._material_names.get(name)
-        if resource_id is None:
-            error = f"no material is registered under the ID {name!r}"
-            raise ValueError(error)
-        return resource_id
+        return self._require_id("material", self._material_names, name)
 
     def mesh(self, name: str) -> Mesh:
         """The Mesh registered under `name`; a typo fails loudly at build time."""
@@ -226,11 +217,7 @@ class AssetRegistry:
 
     def cubemap_id(self, name: str) -> int:
         """The interned cubemap ID registered under `name` (see `mesh_id`)."""
-        resource_id = self._cubemap_names.get(name)
-        if resource_id is None:
-            error = f"no cubemap is registered under the ID {name!r}"
-            raise ValueError(error)
-        return resource_id
+        return self._require_id("cubemap", self._cubemap_names, name)
 
     def cubemap(self, name: str) -> Cubemap:
         """The Cubemap registered under `name` (see `mesh`)."""

@@ -11,8 +11,7 @@ def main() -> None:
     Application entrypoint.
 
     Raises:
-        RuntimeError: In case GLFW couldn't initialize
-        RuntimeError: In case GLFW couldn't create a window
+        RuntimeError: In case GLFW couldn't initialize or create a window
 
     """
     config.CONFIG = config.Config.from_args()

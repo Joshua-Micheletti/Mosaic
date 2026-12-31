@@ -49,10 +49,6 @@ class VulkanBackend(Closable):
     def swapchain(self) -> VulkanSwapchain:
         return self._swapchain
 
-    @property
-    def current_frame(self) -> int:
-        return self._frame_sync.current_frame
-
     def __init__(self, window: Window) -> None:
         # two frames in flight: the GPU can record/draw frame N+1 while frame
         # N is still queued for presentation
@@ -173,7 +169,11 @@ class VulkanBackend(Closable):
         self._swapchain.close()
         size = self._window.size
         self._swapchain = VulkanSwapchain(size[0], size[1], self._device, self._surface)
-        self._frame_sync = VulkanFrameSync(self._device, self._swapchain)
+        # pass the frame count explicitly: the recreated sync must match the
+        # one built in __init__ even if that constant ever changes
+        self._frame_sync = VulkanFrameSync(
+            self._device, self._swapchain, self._MAX_FRAMES_IN_FLIGHT
+        )
 
     def wait_for_framebuffer(self) -> bool:
         """

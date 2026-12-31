@@ -38,6 +38,7 @@ import numpy as np
 from pyglm import glm
 
 from mosaic.engine.core.light import Light
+from mosaic.engine.core.scene.common import register_sky
 from mosaic.engine.core.scene.scene import Scene
 from mosaic.engine.renderer.assets.mesh import cube_mesh
 from mosaic.engine.utils.path_utils import important_directories
@@ -151,11 +152,7 @@ class DemoScene(Scene):
         # TestScene uses — the renderer resolves the name through the
         # registry and SkyPass draws it behind the world)
         super().__init__(store, assets, sky_cubemap_name="sky")
-        sky_dir = important_directories["textures"] / "skybox"
-        assets.register_cubemap(
-            "sky",
-            [sky_dir / f"{face}.png" for face in ("px", "nx", "py", "ny", "pz", "nz")],
-        )
+        register_sky(assets)
 
         # the starting situation, in declaration order: name the files
         # under readable IDs (the registry — engine-owned — loads them),
@@ -182,24 +179,23 @@ class DemoScene(Scene):
                         SCENE_LIGHT_RING_RADIUS * math.sin(angle),
                         SCENE_LIGHT_HEIGHT,
                     ),
-                    color=glm.vec3(1.0, 0.95, 0.85),
+                    color=glm.vec3(1.0, 0.95, 0.85),  # warm white, like the sky
                     intensity=SCENE_LIGHT_INTENSITY,
                     cutoff=SCENE_LIGHT_CUTOFF,
                 )
             )
 
-        # light markers: a small emissive cube sitting exactly at each
-        # light's position, so the sources are visible as they orbit
-        # (TestScene's pattern — the material zeroes its base color, so
-        # the cube ignores lighting and shows pure emissive, reading as
-        # the light itself rather than an object lit by it). ONE cube mesh
-        # shared by every marker: mesh data uploads per registered mesh,
-        # and all markers are the same cube — only the material differs
-        # (emissive must match that light's color). Placed before the
-        # motion parameters below so the arrays cover these rows too —
-        # but excluded from the animation mask, so only the per-frame
-        # translation writes move them (bob or spin would offset a marker
-        # from the light it represents).
+        # light markers: one emissive cube per light, placed exactly at
+        # its position so the sources stay visible as they orbit. The
+        # material zeroes its base color, so the cube ignores lighting
+        # and shows pure emissive, reading as the light itself rather
+        # than an object lit by it. ONE cube mesh shared by every marker:
+        # mesh data uploads per registered mesh, and all markers are the
+        # same cube — only the material differs (emissive must match that
+        # light's color). Placed before the motion parameters below so the
+        # arrays cover these rows too — but excluded from the animation
+        # mask, so only the per-frame translation writes move them (bob
+        # or spin would offset a marker from the light it represents).
         assets.register_mesh("light_cube", cube_mesh())
         self._light_markers = []
         for i, light in enumerate(self.lights):

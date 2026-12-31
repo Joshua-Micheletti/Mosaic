@@ -6,6 +6,7 @@ import numpy as np
 from pyglm import glm
 
 from mosaic.engine.core.light import Light
+from mosaic.engine.core.scene.common import register_sky
 from mosaic.engine.core.scene.scene import Scene
 from mosaic.engine.renderer.assets.mesh import cube_mesh
 from mosaic.engine.utils.path_utils import important_directories
@@ -28,34 +29,29 @@ class TestScene(Scene):
     _LIGHT_ORBIT_RADIUS = 5.0
     _LIGHT_ORBIT_DEGREES_PER_SECOND = 15.0
 
+    # the room's own spin around Z, in degrees/second
+    _ROOM_SPIN_DEGREES_PER_SECOND = 5.0
+
     def __init__(self, store: EntityStore, assets: AssetRegistry) -> None:
         # the Scene base keeps self._store / self._assets for us; the sky
         # cubemap is declared by name and registered below (the renderer
         # resolves the name through the registry)
         super().__init__(store, assets, sky_cubemap_name="sky")
 
-        # the placeholder skybox: six procedural gradient faces (+X, -X, +Y,
-        # -Y, +Z, -Z — the order register_cubemap expects) drawn by the sky
-        # pass behind the world
-        sky_dir = important_directories["textures"] / "skybox"
-        assets.register_cubemap(
-            "sky",
-            [sky_dir / f"{face}.png" for face in ("px", "nx", "py", "ny", "pz", "nz")],
-        )
-
+        # the placeholder skybox (the engine's shared default), then this
+        # scene's own asset bundle
+        register_sky(assets)
         assets.register_model("room", important_directories["models"] / "viking_room.obj")
         assets.register_texture("viking", important_directories["textures"] / "viking_room.png")
         # the material binds the albedo texture to shader parameters; for
         # now albedo is required (no untextured fallback until PBR)
         assets.register_material("viking_room", "viking")
         store.place(
-            "room",
-            "viking_room",
-            np.array([[0.0, 0.0, 0.0]], dtype=np.float32),
+            mesh="room",
+            material="viking_room",
+            positions=np.array([[0.0, 0.0, 0.0]], dtype=np.float32),
             name="room",
         )
-        # room = store.by_name("room")
-        # room.scale = glm.vec3(0.01, 0.01, 0.01)
 
         # one warm point light: the shader's falloff is 1/(d²+1), so a
         # modest intensity suffices; cutoff is generous — the room fits
@@ -64,7 +60,7 @@ class TestScene(Scene):
         self.add_light(
             Light(
                 position=glm.vec3(10.0, 0.0, 2.0),
-                color=glm.vec3(1.0, 0.95, 0.85),
+                color=glm.vec3(1.0, 0.95, 0.85),  # warm white, like the sky
                 intensity=30.0,
                 cutoff=20.0,
             )
@@ -111,7 +107,7 @@ class TestScene(Scene):
 
         room = self._store.by_name("room")
 
-        angle = -glm.radians(self._time * 5)
+        angle = -glm.radians(self._time * self._ROOM_SPIN_DEGREES_PER_SECOND)
         axis = glm.vec3(0.0, 0.0, 1.0)
         room.rotation = glm.rotate(glm.mat4(1.0), angle, axis)
 

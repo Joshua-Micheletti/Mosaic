@@ -190,7 +190,8 @@ def copy_buffer(
     Copy the bytes from a source buffer to a destination buffer.
 
     Works by creating a command buffer with the operation of copying the data
-    from one buffer to the other, submitting the work to the GPU and cleaning up
+    from one buffer to the other, submitting the work to the GPU and cleaning
+    up afterwards.
 
     Args:
         source (vk.VkBuffer): Source buffer.

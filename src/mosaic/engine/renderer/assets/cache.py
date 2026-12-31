@@ -6,8 +6,9 @@ Loading the same file twice must yield the same object so that
 same `Model` share one `VulkanMesh` upload (vertex/index buffers), and
 the same for `Texture`/`VulkanTexture`.
 
-The caches are owned by whoever builds the scene (the renderer), not by
-the pass — they survive pass recreation on swapchain resize.
+The caches are owned by the AssetRegistry (core/entity/registry.py), not by
+the passes — they are loaded once per run and survive pass recreation on
+swapchain resize.
 """
 
 from __future__ import annotations

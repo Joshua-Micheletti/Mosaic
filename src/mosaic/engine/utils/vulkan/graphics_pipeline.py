@@ -147,8 +147,8 @@ def create_graphics_pipeline(
     )
 
     if blend_attachments is None:
-        # define how colors should be blended together when rendering to the
-        # framebuffer: one opaque attachment writing all color channels
+        # define how colors should be blended together when rendering:
+        # one opaque attachment writing all color channels
         blend_attachments = (
             vk.VkPipelineColorBlendAttachmentState(
                 blendEnable=0,

@@ -76,6 +76,9 @@ class ScenePass(RenderStage):
     # the camera (view+proj), and one for the scene's lights. Buffer
     # handles are kept for the descriptor writes; their memory handles are
     # owned by the bag (registered where created, destroyed in close()).
+    # the mapped pointers stay `Any`: ctypes' typed pointer
+    # (c_void_p.value) widens to `int | None`, which the check() wrapper's
+    # cast() would reject even though the pointers are always non-None here
     _entity_ubos: list[vk.VkBuffer]
     _entity_ubos_mapped: list[Any]
     _entity_ubo_stride: int
@@ -471,7 +474,7 @@ class ScenePass(RenderStage):
     @override
     def resize(self, width: int = 0, height: int = 0) -> None:
         """
-        Resize the triangle pass.
+        Resize the scene pass.
 
         Args:
             width (int, optional): Width of the rendering area.

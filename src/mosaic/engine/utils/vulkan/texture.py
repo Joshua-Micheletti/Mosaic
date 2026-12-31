@@ -34,6 +34,31 @@ class ImageData:
     height: int
 
 
+def _clamp_mip_levels(mip_levels: int, width: int, height: int, caller: str) -> int:
+    """
+    Resolve a requested mip-level count against the image's maximum.
+
+    0 means "all levels the format supports"; a count above the maximum is
+    clamped with a warning naming `caller`. Idempotent — an already-clamped
+    value passes through untouched, so nested creation helpers can all
+    funnel through this without double warnings.
+    """
+    if mip_levels == 1:
+        return mip_levels
+    max_mip_levels = calculate_mip_levels(width, height)
+    if mip_levels == 0:
+        return max_mip_levels
+    if max_mip_levels < mip_levels:
+        logger.warning(
+            "Max mip levels surpassed in %s. Max: %s, given: %s",
+            caller,
+            max_mip_levels,
+            mip_levels,
+        )
+        return max_mip_levels
+    return mip_levels
+
+
 def create_image(
     device: VulkanDevice,
     width: int,
@@ -55,7 +80,7 @@ def create_image(
         tiling (int): Vulkan tiling flag for the image
         usage (int): Vulkan usage flag for the image
         memory_properties (int): Vulkan memory property flag for the image
-        image_format (int): Vulkan format flag for the image
+        image_format (vk.VkFormat): Vulkan format flag for the image
         mip_levels (int): Number of mipmaps to generate. Setting it to 0 will use the highest
                           amount of mip levels available
         samples (VkSampleCountFlagBits): Multisample count of the image
@@ -66,17 +91,7 @@ def create_image(
 
     """
     if mip_levels != 1:
-        max_mip_levels = calculate_mip_levels(width, height)
-
-        if mip_levels == 0:
-            mip_levels = max_mip_levels
-        elif max_mip_levels < mip_levels:
-            logger.warning(
-                "Max mip levels surpassed in create_image. Max: %s, given: %s",
-                max_mip_levels,
-                mip_levels,
-            )
-            mip_levels = max_mip_levels
+        mip_levels = _clamp_mip_levels(mip_levels, width, height, "create_image")
 
     image_info = vk.VkImageCreateInfo(
         imageType=vk.VkImageType.VK_IMAGE_TYPE_2D,
@@ -213,17 +228,7 @@ def create_texture(
 
     """
     if mip_levels != 1:
-        max_mip_levels = calculate_mip_levels(width, height)
-
-        if mip_levels == 0:
-            mip_levels = max_mip_levels
-        elif max_mip_levels < mip_levels:
-            logger.warning(
-                "Max mip levels surpassed in create_texture. Max: %s, given: %s",
-                max_mip_levels,
-                mip_levels,
-            )
-            mip_levels = max_mip_levels
+        mip_levels = _clamp_mip_levels(mip_levels, width, height, "create_texture")
 
     # create the image and associated memory
     texture_image, texture_image_memory = create_image(
@@ -275,17 +280,9 @@ def create_texture_from_image(
 
     """
     if mip_levels != 1:
-        max_mip_levels = calculate_mip_levels(image.width, image.height)
-
-        if mip_levels == 0:
-            mip_levels = max_mip_levels
-        elif max_mip_levels < mip_levels:
-            logger.warning(
-                "Max mip levels surpassed in create_texture_from_image. Max: %s, given: %s",
-                max_mip_levels,
-                mip_levels,
-            )
-            mip_levels = max_mip_levels
+        mip_levels = _clamp_mip_levels(
+            mip_levels, image.width, image.height, "create_texture_from_image"
+        )
 
     if mip_levels > 1:
         # call used as a validation check, ignore the return value

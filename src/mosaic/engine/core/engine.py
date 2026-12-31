@@ -9,7 +9,7 @@ from pyglm import glm
 from mosaic.engine.core.camera.camera import Camera
 from mosaic.engine.core.entity.entity_store import EntityStore
 from mosaic.engine.core.entity.registry import AssetRegistry
-from mosaic.engine.core.scene.demo_scene import DemoScene
+from mosaic.engine.core.scene.test_scene import TestScene
 from mosaic.engine.platform.input.input import Key
 from mosaic.engine.platform.platform import Platform
 from mosaic.engine.renderer.renderer import Renderer
@@ -42,11 +42,10 @@ class Engine(Closable, Runnable):
         # elapsed time.
         self._assets = AssetRegistry()
         self._store = EntityStore(self._assets)
-        # the scene: the grid — thousands of entities, each with its own
-        # motion parameters, all written every frame by the scene and
-        # diffed by the store (see demo_scene.py). Swap the concrete scene
-        # here when testing (TestScene exercises the authoring API).
-        self._scene: Scene = DemoScene(self._store, self._assets)
+        # the scene: the engine only knows the Scene ABC — the concrete
+        # scene below is swapped here when testing (TestScene exercises the
+        # authoring API; DemoScene is the big grid scene)
+        self._scene: Scene = TestScene(self._store, self._assets)
         # the composition layer owns the camera too: it is backend-agnostic
         # state (orientation + view/projection matrices), borrowed by the
         # renderer and read by the scene pass each frame. The initial
@@ -126,8 +125,6 @@ class Engine(Closable, Runnable):
                 # against what the GPU last saw and publish only what changed
                 measure_call("Scene.update", self._scene.update, dt)
                 measure_call("EntityStore.sync", self._store.sync)
-
-                # self._log_input_edges()
 
                 size = self._platform.window.handle_resize()
                 if size is not None:
