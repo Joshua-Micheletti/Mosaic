@@ -210,7 +210,7 @@ Verified with ruff + ty (+ engine launch for runtime changes); most on
   with try/except unwind), stale pyproject config. The "dead animation" was
   not a bug — `elapsed_seconds = 0` is intentional.
 - **TrianglePass split:** the ~840-line tutorial monolith became
-  `ScenePass` (`scene_pass.py`). API-agnostic asset data
+  `ScenePass` (`passes/scene_pass.py`). API-agnostic asset data
   (`Vertex`/`Mesh`/`Model`/`Texture` in `renderer/assets/`), Vulkan GPU
   wrappers (`VulkanMesh`/`VulkanTexture` in `vulkan_renderer/`),
   `UniformBufferObject` in its own module, asset paths as constructor

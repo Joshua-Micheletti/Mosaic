@@ -89,7 +89,7 @@ This document has three parts:
 - **`renderer/assets/__init__.py`** — now exports `Cubemap` and
   `Material` alongside `Mesh`/`Model`/`Texture`/`Vertex` (they were part
   of the public assets API but missing from the package surface).
-- **`renderer/vulkan_renderer/scene_pass.py`** — stale "triangle pass"
+- **`renderer/vulkan_renderer/passes/scene_pass.py`** — stale "triangle pass"
   wording in `resize()`'s docstring (the pass was renamed to scene pass
   in the split); the class-annotation comment on the mapped-UBO fields
   now explains why those lists stay `Any` (ctypes pointer types the
@@ -114,7 +114,7 @@ This document has three parts:
 - **UBO `SIZE` class constants** — `EntityUniformBuffer.SIZE`,
   `CameraUniformBuffer.SIZE` and `LightsUniformBuffer.SIZE` replace all
   eight "pack a template instance and measure its length" idioms across
-  `scene_pass.py` / `sky_pass.py` (old item 2). For the two fixed-layout
+  `passes/scene_pass.py` / `passes/sky_pass.py` (old item 2). For the two fixed-layout
   UBOs the constant derives from the same `struct` format string
   `to_bytes()` packs with (`_ENTITY_FORMAT` / `_CAMERA_FORMAT`), so the
   format lives in exactly one place; the lights size is the documented
@@ -132,11 +132,20 @@ This document has three parts:
 - **Typing sweep** (old item 5): `render_targets.py` and
   `scene_gpu_assets.py` turned out to be already fully concretely typed
   — no `list[Any]` remained to convert. The only `Any` left in
-  `scene_pass.py` are the mapped-UBO pointer lists and the descriptor
+  `passes/scene_pass.py` are the mapped-UBO pointer lists and the descriptor
   pointer table, both documented as ctypes pointer types the type
   checker cannot name (`ctypes.POINTER(X)` is not a valid type
   expression here); `GpuObjects._owned` keeps its `Any` by design
   (heterogeneous handle bag).
+
+### Deferred item 1, renumbered (applied 2026-12-31)
+
+- **`passes/scene_pass.py`: shared `_record_rendering_instance()`**
+  (deferred item 1). The 1x and MSAA record paths differed only in
+  which color image they transitioned and rendered into: `record()`
+  now picks that image (swapchain image or the image's MSAA target)
+  and calls the single shared body. `_record_multisampled` is gone.
+  Verified at runtime with both `--samples 1` and `--samples 4`.
 
 ---
 
@@ -144,22 +153,12 @@ This document has three parts:
 
 Ordered roughly by (value ÷ risk). Each item: **what**, **why**, **how**.
 Items 1–5 of the original numbering (the "high value, low risk" UBO
-batch) were applied on 2026-12-31 — see §1; the list below is
-renumbered.
+batch) and the renumbered item 1 (ScenePass record dedup) were
+applied on 2026-12-31 — see §1; the list below is renumbered.
 
 ### High value, medium risk
 
-1. **Shared `_record_rendering_instance()` in `ScenePass`**
-   (`scene_pass.py:163-231` vs `379-414`).
-   *What:* the 1× and MSAA record paths duplicate ~45 lines (bind points,
-   UBO binding, descriptor sets, draw call) differing only in color
-   attachment.
-   *Why:* every future per-draw change (new descriptor, new push
-   constant) must be made twice; they have already drifted once.
-   *How:* extract the common body, parameterize the color-attachment
-   setup; verify both `--samples 1` and `--samples 4` paths render.
-
-2. **`staging_buffer` context manager**
+1. **`staging_buffer` context manager**
    (`utils/vulkan/memory.py:54-85` vs `utils/vulkan/texture.py:299-309`).
    *What:* create+load+destroy of a host-visible staging buffer is
    hand-copied; the texture path leaks the buffer/memory if anything
@@ -169,7 +168,7 @@ renumbered.
    on exception. Callers: texture upload, mipmap generation, future
    readback paths.
 
-3. **`allocate_memory()` helper**
+2. **`allocate_memory()` helper**
    (`utils/vulkan/memory.py:121-153` vs `texture.py:98-126`,
    `vulkan_cubemap.py:114-132`).
    *What:* the allocate-tail (requirements → find_memory_type →
@@ -177,14 +176,14 @@ renumbered.
    *How:* `allocate_memory(device, requirements, properties)` returning
    the `VkDeviceMemory`; register with `GpuObjects` at the call site.
 
-4. **Sampler creation dedup**
+3. **Sampler creation dedup**
    (`vulkan_texture.py:77-105` vs `vulkan_cubemap.py:268-301`).
    *What:* sampler creation (filtering, address modes, LOD clamp,
    anisotropy) exists twice with small differences.
    *How:* `create_sampler(device, bag, *, max_lod, anisotropic)` in
    `utils/vulkan/texture.py`; both callers pass their settings.
 
-5. **`VulkanCubemap` reuses `create_image`/`create_view`.**
+4. **`VulkanCubemap` reuses `create_image`/`create_view`.**
     *What:* the cubemap GPU wrapper re-implements image and view creation
     instead of calling the shared texture utils.
     *How:* same `create_image` util with an `arrayLayers`/type parameter
@@ -193,7 +192,7 @@ renumbered.
 
 ### Medium value, medium risk
 
-6. **Delete the dead resize plumbing.**
+5. **Delete the dead resize plumbing.**
     `RenderStage.resize()` / `Resizable` are never called externally;
     `ScenePass.resize()` contains dead viewport/scissor code and
     `VulkanRenderer.resize()` (`vulkan_renderer.py:219`) ignores
@@ -204,7 +203,7 @@ renumbered.
     `VulkanRenderer.resize()` actually forward dimensions. Decide the
     ownership story first; deleting is the smaller change.
 
-7. **Descriptor pool/set allocation dedup** → new
+6. **Descriptor pool/set allocation dedup** → new
     `utils/vulkan/descriptors.py`.
     *What:* pool creation + per-frame set allocation is duplicated across
     scene and sky passes.
@@ -213,42 +212,42 @@ renumbered.
     *How:* move pool creation and set allocation into shared helpers;
     passes keep their layout creation.
 
-8. **Pipeline scaffolding dedup** (scene vs sky, ~35 lines each).
+7. **Pipeline scaffolding dedup** (scene vs sky, ~35 lines each).
     *What:* render-pass info, pipeline cache handling, layout creation
     are parallel blocks in both passes.
     *How:* a `load_pipeline(...)` helper in `utils/vulkan/` parameterized
     by shader module + layout + extent. Only worth doing together with
-    item 7, since both touch the same creation sequence.
+    item 6, since both touch the same creation sequence.
 
-9. **`generate_mipmaps` barrier consolidation** (~60 lines).
+8. **`generate_mipmaps` barrier consolidation** (~60 lines).
     *What:* mip generation hand-rolls `vkCmdPipelineBarrier` three times
     (one per mip step) although `transition_image_layout` already exists.
     *How:* loop the existing transition helper over the mip chain. Risk:
     barriers are easy to get subtly wrong; needs a visual check of the
     mipmapped texture.
 
-10. **`albedo_ids` computed twice**
-    (`scene_gpu_assets.py:73-79` and `scene_pass.py:986-989`).
+9. **`albedo_ids` computed twice**
+    (`scene_gpu_assets.py:73-79` and `passes/scene_pass.py:881-884`).
     *How:* compute once in the GPU-assets layer, expose as a property.
     Low risk, small win.
 
 ### Low value / judgment calls (leave unless asked)
 
-11. **`input.py` edge detection.** Keyboard and Mouse carry ~45 identical
+10. **`input.py` edge detection.** Keyboard and Mouse carry ~45 identical
     edge-tracking lines each. A shared `_EdgeTracker` would remove them,
     but the codebase favors explicit, readable state over clever
     shared machinery, and the input layer is freshly built and stable.
     Documented, not applied.
 
-12. **`entity_store` snapshot copyto trio** — three nearly identical
+11. **`entity_store` snapshot copyto trio** — three nearly identical
     `np.copyto` blocks; extracting them saves 6 lines of the most
     performance-sensitive code in the engine for no clarity gain. Skipped.
 
-13. **`utils/media/image` hardcodes 4 bytes/pixel** — correct for the
+12. **`utils/media/image` hardcodes 4 bytes/pixel** — correct for the
     RGBA formats actually loaded; only worth parameterizing when a
     non-RGBA format is added.
 
-14. **`vulkan_swapchain.py:224` hardcoded `oldSwapchain=0` in the
+13. **`vulkan_swapchain.py:224` hardcoded `oldSwapchain=0` in the
     recreation path** — works today (recreation happens before the old
     swapchain handle matters), but a future swapchain-retirement change
     will need to pass the real old handle. Noted, not changed.

@@ -164,15 +164,48 @@ class ScenePass(RenderStage):
 
     @override
     def record(self, command_buffer: vk.VkCommandBuffer, image_index: int) -> None:
-        if self._targets.multisampled:
-            self._record_multisampled(command_buffer, image_index)
-            return
+        # Both record paths draw the same geometry with the same attachment
+        # state; they differ only in which color image receives it: the 1x
+        # path draws into the swapchain image itself, the MSAA path into
+        # this image's multisampled color target.
+        color_image = (
+            self._targets.multisampled_color_images[image_index]
+            if self._targets.multisampled
+            else self._swapchain.swapchain_images[image_index]
+        )
+        self._record_rendering_instance(command_buffer, image_index, color_image)
 
-        # Before starting rendering, transition the swapchain image to ColorAttachmentOptimal
+    def _record_rendering_instance(
+        self,
+        command_buffer: vk.VkCommandBuffer,
+        image_index: int,
+        color_image: vk.VkImage,
+    ) -> None:
+        """
+        Record one rendering instance (transitions, attachments, begin/draw/end).
+
+        Shared by both record paths — they differ only in the color image
+        (chosen in ``record()``).
+
+        The resolve (MSAA) and the presentation transition are *not* here:
+        they belong to PresentTargets, recorded after the sky pass (which
+        draws into the same attachments).
+
+        Args:
+            command_buffer (VkCommandBuffer): Command buffer being recorded.
+            image_index (int): Index of the acquired swapchain image (its
+                descriptor sets hold this frame's UBOs).
+            color_image (VkImage): The color attachment this draw renders
+                into — the swapchain image (1x) or the image's MSAA target.
+
+        """
+        # the color target: UNDEFINED -> ColorAttachmentOptimal; the
+        # rendering instance clears it, so the previous content does not
+        # matter
         transition_image_layout(
             device=self._device.device,
             command_buffer=command_buffer,
-            image=self._swapchain.swapchain_images[image_index],
+            image=color_image,
             transition=ImageLayoutTransition(
                 old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED,
                 new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -228,10 +261,10 @@ class ScenePass(RenderStage):
         # finish the rendering commands
         self._device.device.vkCmdEndRendering(command_buffer)
 
-        # the swapchain image is *not* handed to the presentation engine
-        # here: the sky pass records after this pass into the same
-        # attachments, and only once the frame is truly done can PresentTargets
-        # do the resolve (MSAA) and the PRESENT_SRC transition
+        # the color target is *not* handed to the presentation engine here:
+        # the sky pass records after this pass into the same attachments,
+        # and only once the frame is truly done can PresentTargets do the
+        # resolve (MSAA) and the PRESENT_SRC transition
 
     def _record_depth_transition(self, command_buffer: vk.VkCommandBuffer) -> None:
         """
@@ -345,80 +378,6 @@ class ScenePass(RenderStage):
                 0,  # vertex offset
                 0,  # first instance
             )
-
-    def _record_multisampled(self, command_buffer: vk.VkCommandBuffer, image_index: int) -> None:
-        """
-        Record the draw into this image's MSAA color target.
-
-        The resolve and the presentation transition are *not* here: they
-        belong to PresentTargets, recorded after the sky pass (which draws
-        into the same attachments).
-
-        Args:
-            command_buffer (VkCommandBuffer): Command buffer being recorded.
-            image_index (int): Index of the acquired swapchain image.
-
-        """
-        msaa_image = self._targets.multisampled_color_images[image_index]
-
-        # MSAA target: UNDEFINED -> ColorAttachmentOptimal; the rendering
-        # instance clears it, so the previous content does not matter
-        transition_image_layout(
-            device=self._device.device,
-            command_buffer=command_buffer,
-            image=msaa_image,
-            transition=ImageLayoutTransition(
-                old_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED,
-                new_layout=vk.VkImageLayout.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                src_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_NONE,
-                dst_access_mask=vk.VkAccessFlagBits2.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                src_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                dst_stage_mask=vk.VkPipelineStageFlagBits2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            ),
-        )
-
-        self._record_depth_transition(command_buffer)
-
-        clear_value = vk.VkClearValue(color=vk.VkClearColorValue(float32=(0.01, 0.01, 0.02, 1.0)))
-        clear_depth = vk.VkClearValue(
-            depthStencil=vk.VkClearDepthStencilValue(depth=1.0, stencil=0)
-        )
-
-        rendering_attachment_info = vk.VkRenderingAttachmentInfo(
-            imageView=self._targets.color_image_view(image_index),
-            imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            loadOp=vk.VkAttachmentLoadOp.VK_ATTACHMENT_LOAD_OP_CLEAR,
-            storeOp=vk.VkAttachmentStoreOp.VK_ATTACHMENT_STORE_OP_STORE,
-            clearValue=clear_value,
-        )
-
-        depth_attachment_info = vk.VkRenderingAttachmentInfo(
-            imageView=self._targets.depth_image_view,
-            imageLayout=vk.VkImageLayout.VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-            loadOp=vk.VkAttachmentLoadOp.VK_ATTACHMENT_LOAD_OP_CLEAR,
-            # STORE, not DONT_CARE — see the 1x path's comment: the sky
-            # pass's rendering instance LOADs this depth buffer
-            storeOp=vk.VkAttachmentStoreOp.VK_ATTACHMENT_STORE_OP_STORE,
-            clearValue=clear_depth,
-        )
-
-        rendering_info = vk.VkRenderingInfo(
-            renderArea=vk.VkRect2D(
-                offset=vk.VkOffset2D(x=0, y=0), extent=self._swapchain.swapchain_extent
-            ),
-            layerCount=1,
-            colorAttachmentCount=1,
-            pColorAttachments=pointer(rendering_attachment_info),
-            pDepthAttachment=pointer(depth_attachment_info),
-        )
-
-        self._device.device.vkCmdBeginRendering(command_buffer, rendering_info)
-        self._record_draw(command_buffer, image_index)
-        self._device.device.vkCmdEndRendering(command_buffer)
-
-        # the MSAA target stays COLOR_ATTACHMENT_OPTIMAL: the sky pass
-        # records after this one into the same target, and PresentTargets
-        # (recorded last) transitions it to TRANSFER_SRC for the resolve
 
     @override
     def update(self, image_index: int) -> None:
